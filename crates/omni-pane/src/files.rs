@@ -62,6 +62,8 @@ use folder_sizes::{FolderSizes, FsSizeSource, apply_folder_size};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::PopupMenu;
+#[cfg(not(target_os = "macos"))]
+use gpui_component::menu::PopupMenuItem;
 #[cfg(test)]
 use listing::ItemCount;
 use listing::{FsDirSource, Listing, ListingCache, Row, SidebarSpec};
@@ -2675,7 +2677,7 @@ impl Files {
         // so the dispatch never draws re-entrantly. The focus may have moved
         // on by the time the deferred keystroke runs; select only if the
         // path input still holds it.
-        if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
+        if let Ok(select_all) = gpui::Keystroke::parse(crate::platform::key("cmd-a")) {
             let path_input = self.path_input.read(cx).focus_handle(cx);
             w.defer(cx, move |w, cx| {
                 if path_input.is_focused(w) {
@@ -2746,7 +2748,7 @@ impl Files {
                 px((trigger.y + trigger.height) as f32),
             );
             let weak = cx.weak_entity();
-            let builder = move |mut menu: PopupMenu, _, _| {
+            let builder = move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
                 for item in descriptor.items() {
                     let action = item.command;
                     let weak = weak.clone();
@@ -2906,7 +2908,7 @@ impl Files {
                 px((trigger.y + trigger.height) as f32),
             );
             let weak = cx.weak_entity();
-            let builder = move |mut menu: PopupMenu, _, _| {
+            let builder = move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
                 for item in descriptor.items() {
                     let (arrow, offset) = item.command;
                     let weak = weak.clone();
@@ -3019,7 +3021,7 @@ impl Files {
         self.add_input.update(cx, |input, cx| input.focus(w, cx));
         // Defer the select-all keystroke: dispatching inside this update
         // would draw the window re-entrantly and double-lease the Root.
-        if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
+        if let Ok(select_all) = gpui::Keystroke::parse(crate::platform::key("cmd-a")) {
             w.defer(cx, move |w, cx| {
                 w.dispatch_keystroke(select_all, cx);
             });

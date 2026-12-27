@@ -221,10 +221,13 @@ impl ViewerMenuBuilder {
             if !matches!(self.entries.last(), Some(ViewerMenuEntry::Separator) | None) {
                 self.entries.push(ViewerMenuEntry::Separator);
             }
-            for command in EXTERNAL_HANDOFF_TAIL {
+            for command in EXTERNAL_HANDOFF_TAIL
+                .into_iter()
+                .filter(crate::platform::offers)
+            {
                 self.entries.push(ViewerMenuEntry::Row(ViewerMenuRow {
                     label: match command {
-                        Command::ShowInFinder => "Show in Finder",
+                        Command::ShowInFinder => crate::platform::SHOW_IN_FILE_MANAGER,
                         Command::OpenWith => "Open With…",
                         Command::OpenInDefaultBrowser => "Open in Default Browser",
                         Command::Share => "Share…",
@@ -324,7 +327,7 @@ pub(crate) fn render_error_card<V: 'static>(
 ) -> gpui::AnyElement {
     let retry = Arc::new(retry);
     let (reveal, open_with) = (shell.workspace_run.clone(), shell.workspace_run.clone());
-    let actions = vec![
+    let mut actions = vec![
         crate::ui::labeled_button("viewer-retry", gpui_component::Size::Small)
             .label("Retry")
             .on_click(cx.listener({
@@ -333,7 +336,7 @@ pub(crate) fn render_error_card<V: 'static>(
             }))
             .into_any_element(),
         crate::ui::labeled_button("viewer-reveal", gpui_component::Size::Small)
-            .label("Show in Finder")
+            .label(crate::platform::SHOW_IN_FILE_MANAGER)
             .on_click(move |_, window, cx| {
                 ViewerShell::run_for_listener(&reveal, Command::ShowInFinder, window, cx)
             })
@@ -345,6 +348,9 @@ pub(crate) fn render_error_card<V: 'static>(
             })
             .into_any_element(),
     ];
+    if !crate::platform::offers(&Command::OpenWith) {
+        actions.pop();
+    }
     error_card_body(title, meta_lines, extra, status, reason, actions, cx).into_any_element()
 }
 

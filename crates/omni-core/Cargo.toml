@@ -101,7 +101,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # Keeps a saved file's access list (#818); already in the lockfile. MIT/Apache-2.0.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Quartz filter registry parity test (#441): the QuartzFilterManager class is

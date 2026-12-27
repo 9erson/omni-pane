@@ -34,7 +34,9 @@ fn snapshot() -> Vec<(String, Vec<u8>)> {
     {
         return FIXTURE.with_borrow(Clone::clone).unwrap_or_default();
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(target_os = "macos"), not(test)))]
+    return Vec::new();
+    #[cfg(all(target_os = "macos", not(test)))]
     {
         let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
         let Some(types) = pasteboard.types() else {
@@ -86,7 +88,9 @@ fn pasteboard_types() -> Vec<String> {
                 .collect()
         });
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(target_os = "macos"), not(test)))]
+    return Vec::new();
+    #[cfg(all(target_os = "macos", not(test)))]
     {
         let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
         pasteboard

@@ -841,7 +841,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::CopyPathTarget,
     ),
     spec(
-        "Show in Finder",
+        crate::platform::SHOW_IN_FILE_MANAGER,
         Command::ShowInFinder,
         CommandScope::FileOrFolderTarget,
     ),
@@ -3500,7 +3500,9 @@ pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
     doc(DocCommand::ClearCell),
 ];
 
-/// Global default shortcut entry: `(default_key, command, low_precedence)`.
+/// Global default shortcut entry: `(default_key, command, low_precedence)`,
+/// as macOS has them. [`crate::platform`] turns these tables into the ones in
+/// effect, so read them through it.
 /// `low_precedence` entries install before custom overrides so GPUI's
 /// later-wins precedence preserves existing user shortcuts.
 pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
@@ -3655,7 +3657,7 @@ pub(crate) fn editor_keys(
     overrides: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(String, Command)> {
     let mut keys: Vec<(String, Command)> = Vec::new();
-    for &(default, command) in EDITOR_SHORTCUTS {
+    for &(default, command) in crate::platform::editor_shortcuts() {
         let custom = overrides
             .get(&format!("{command:?}"))
             .filter(|key| crate::commands::valid_shortcut(key));
@@ -3668,6 +3670,14 @@ pub(crate) fn editor_keys(
     keys
 }
 
+/// [`UNBOUND_SHORTCUTS`] this platform offers.
+pub(crate) fn unbound_shortcuts() -> impl Iterator<Item = Command> {
+    UNBOUND_SHORTCUTS
+        .iter()
+        .copied()
+        .filter(crate::platform::offers)
+}
+
 /// Every key in effect that Settings can rebind, with its command.
 pub(crate) fn bound_keys(
     overrides: &std::collections::BTreeMap<String, String>,
@@ -3678,12 +3688,10 @@ pub(crate) fn bound_keys(
             .filter(|key| crate::commands::valid_shortcut(key))
             .cloned()
     };
-    let globals = GLOBAL_SHORTCUTS
+    let globals = crate::platform::global_shortcuts()
         .iter()
         .map(|&(key, command, _)| (custom(&command).unwrap_or_else(|| key.to_owned()), command));
-    let unbound = UNBOUND_SHORTCUTS
-        .iter()
-        .filter_map(|&command| Some((custom(&command)?, command)));
+    let unbound = unbound_shortcuts().filter_map(|command| Some((custom(&command)?, command)));
     globals
         .chain(unbound)
         .chain(editor_keys(overrides))
@@ -3715,12 +3723,12 @@ pub(crate) fn shortcut_owner(
 
 /// Every row the Settings shortcut editor offers: `(default_key, command)`.
 pub(crate) fn rebindable_shortcuts() -> Vec<(&'static str, Command)> {
-    let mut rows: Vec<(&'static str, Command)> = GLOBAL_SHORTCUTS
+    let mut rows: Vec<(&'static str, Command)> = crate::platform::global_shortcuts()
         .iter()
         .map(|&(key, command, _)| (key, command))
         .collect();
-    rows.extend(UNBOUND_SHORTCUTS.iter().map(|&command| ("", command)));
-    for &(key, command) in EDITOR_SHORTCUTS {
+    rows.extend(unbound_shortcuts().map(|command| ("", command)));
+    for &(key, command) in crate::platform::editor_shortcuts() {
         if !rows.iter().any(|(_, seen)| *seen == command) {
             rows.push((key, command));
         }
@@ -4561,6 +4569,7 @@ pub(crate) fn palette_label(cmd: &Command) -> Option<&'static str> {
 pub(crate) fn palette_iter() -> impl Iterator<Item = (&'static str, Command)> {
     PALETTE_COMMANDS
         .iter()
+        .filter(|spec| crate::platform::offers(&spec.command))
         .map(|spec| (spec.label, spec.command))
 }
 
@@ -4851,6 +4860,9 @@ pub(crate) fn command_applies(query: &TabQuery<'_>, command: &Command) -> bool {
         file_targets,
         path_facts,
     } = *query;
+    if !crate::platform::offers(command) {
+        return false;
+    }
     if let Command::Export(target) = command {
         let ext = active_path
             .and_then(Path::extension)

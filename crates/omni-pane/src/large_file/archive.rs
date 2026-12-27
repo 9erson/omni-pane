@@ -182,12 +182,15 @@ impl Workspace {
             }
             return;
         }
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Extract".into()),
-        });
+        let answer = crate::file_dialog::paths(
+            cx,
+            PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Extract".into()),
+            },
+        );
         let view = view.downgrade();
         cx.spawn_in(w, async move |weak, cx| {
             let answer = answer.await;

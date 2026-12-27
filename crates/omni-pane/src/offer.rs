@@ -30,7 +30,7 @@ pub(crate) fn offered(
     view_offers: bool,
     command: &Command,
 ) -> bool {
-    view_offers && file_offers(query, rows, command)
+    view_offers && crate::platform::offers(command) && file_offers(query, rows, command)
 }
 
 /// The rows that act on the file rather than on one viewer, then the

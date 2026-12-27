@@ -93,6 +93,12 @@ pub(crate) fn record_panic(message: &str, location: &str) {
     });
 }
 
+#[cfg(not(target_os = "macos"))]
+fn macos_version() -> String {
+    std::env::consts::OS.to_owned()
+}
+
+#[cfg(target_os = "macos")]
 fn macos_version() -> String {
     let version = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
     format!(
@@ -107,19 +113,81 @@ pub(crate) fn alive(run: RunId) -> bool {
         // An earlier run may have had this process id.
         return CURRENT.get().is_some_and(|(_, current)| *current == run);
     }
-    let Ok(pid) = i32::try_from(run.pid) else {
-        return false;
-    };
+    began(run.pid).is_some_and(|began| {
+        // A process that began after the run did has only its number. The
+        // second of slack is for a clock that stepped.
+        began.is_none_or(|began| began <= run.started_ms.saturating_add(1_000))
+    })
+}
+
+/// `None` when no process has this id, else when it began, if the system will
+/// say.
+#[cfg(unix)]
+fn began(pid: u32) -> Option<Option<u64>> {
+    let pid = i32::try_from(pid).ok()?;
     // SAFETY: signal 0 only asks whether the process exists.
     let sent = unsafe { libc::kill(pid, 0) };
     let exists = sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    // A process that began after the run did has only its number. The second
-    // of slack is for a clock that stepped.
-    exists
-        && process_start_ms(pid).is_none_or(|began| began <= run.started_ms.saturating_add(1_000))
+    exists.then(|| process_start_ms(pid))
+}
+
+#[cfg(windows)]
+fn began(pid: u32) -> Option<Option<u64>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: plain calls; the handle is checked and closed, and the
+    // out-pointers are to live locals.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut code = 0;
+        let running = GetExitCodeProcess(process, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        let mut times = [FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        }; 4];
+        let [created, ended, kernel, user] = &mut times;
+        let known = GetProcessTimes(process, created, ended, kernel, user) != 0;
+        CloseHandle(process);
+        // 100 ns steps since 1601.
+        let ticks = u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime);
+        running.then(|| {
+            known
+                .then(|| (ticks / 10_000).checked_sub(11_644_473_600_000))
+                .flatten()
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_start_ms(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name before it may hold anything, so count from its closing bracket.
+    let ticks: u64 = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()?;
+    let boot: u64 = std::fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    // SAFETY: asks for a constant of the system.
+    let rate = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    Some(boot * 1_000 + ticks * 1_000 / rate.max(1))
 }
 
 /// When the process now holding `pid` began, if macOS will say.
+#[cfg(target_os = "macos")]
 fn process_start_ms(pid: i32) -> Option<u64> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;

@@ -1,8 +1,6 @@
 //! Embedding the simple fonts a document only names. Widths come from the
 //! embedded program; a substitute whose metrics differ is refused.
 
-use std::path::Path;
-
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 
 use super::{name_of, resolve};
@@ -123,9 +121,7 @@ pub fn system_font(base: &str) -> Option<(String, Vec<u8>)> {
             base.replace(['-', ','], " ").replace('/', "")
         }
     };
-    ["/System/Library/Fonts/Supplemental", "/Library/Fonts"]
-        .iter()
-        .find_map(|dir| std::fs::read(Path::new(dir).join(format!("{file}.ttf"))).ok())
+    crate::system_fonts::read(&format!("{file}.ttf"))
         .map(|bytes| (known.map_or(file.clone(), str::to_owned), bytes))
 }
 

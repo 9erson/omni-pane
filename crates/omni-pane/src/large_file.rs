@@ -315,7 +315,7 @@ impl LargeFile {
         };
         let data = output.data.clone();
         let directory = self.watch.path().parent().unwrap_or(Path::new("."));
-        let answer = cx.prompt_for_new_path(directory, Some(output.filename));
+        let answer = crate::file_dialog::new_path(cx, directory, Some(output.filename));
         cx.spawn_in(window, async move |weak, cx| {
             let message = match answer.await {
                 Ok(Ok(Some(path))) => {
@@ -346,12 +346,15 @@ impl LargeFile {
         let Some(raw) = view.raw.clone() else { return };
         let offset = view.offset;
         let generation = self.watch.generation();
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
+        let answer = crate::file_dialog::paths(
+            cx,
+            PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: None,
+            },
+        );
         cx.spawn_in(w, async move |weak, cx| {
             let Ok(Ok(Some(paths))) = answer.await else {
                 return;
@@ -660,8 +663,14 @@ impl Render for LargeFile {
         }
         for (label, cmd) in [
             ("Open With…", crate::commands::Command::OpenWith),
-            ("Show in Finder", crate::commands::Command::ShowInFinder),
+            (
+                crate::platform::SHOW_IN_FILE_MANAGER,
+                crate::commands::Command::ShowInFinder,
+            ),
         ] {
+            if !crate::platform::offers(&cmd) {
+                continue;
+            }
             nav = nav.child(button(label, cx, move |this, w, cx| {
                 if let Some(run) = &this.workspace_run {
                     run(cmd, w, cx)
@@ -873,7 +882,7 @@ impl Render for LargeFile {
                                                 let modifiers = event.modifiers();
                                                 this.archive_row_clicked(
                                                     &key,
-                                                    modifiers.platform,
+                                                    crate::platform::secondary(&modifiers),
                                                     modifiers.shift,
                                                     w,
                                                     cx,
@@ -949,17 +958,24 @@ impl Render for LargeFile {
 
 impl LargeFile {
     fn render_video_card(&self, view: &Preview, cx: &mut Context<Self>) -> gpui::Div {
-        let mut nav = bar("video-controls")
-            .child(button("Open With…", cx, |this, w, cx| {
+        let open_with = crate::platform::offers(&crate::commands::Command::OpenWith).then(|| {
+            button("Open With…", cx, |this, w, cx| {
                 if let Some(run) = &this.workspace_run {
                     run(crate::commands::Command::OpenWith, w, cx);
                 }
-            }))
-            .child(button("Show in Finder", cx, |this, w, cx| {
-                if let Some(run) = &this.workspace_run {
-                    run(crate::commands::Command::ShowInFinder, w, cx);
-                }
-            }))
+            })
+        });
+        let mut nav = bar("video-controls")
+            .children(open_with)
+            .child(button(
+                crate::platform::SHOW_IN_FILE_MANAGER,
+                cx,
+                |this, w, cx| {
+                    if let Some(run) = &this.workspace_run {
+                        run(crate::commands::Command::ShowInFinder, w, cx);
+                    }
+                },
+            ))
             .child(button("Copy details", cx, |this, _, cx| {
                 let text = this.input.read(cx).value().to_string();
                 cx.write_to_clipboard(ClipboardItem::new_string(text));

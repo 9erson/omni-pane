@@ -131,11 +131,7 @@ impl Browser {
                 });
             }
         });
-        let profile = std::env::var_os("HOME")
-            .filter(|_| !cfg!(test))
-            .map(|home| {
-                std::path::PathBuf::from(home).join("Library/Application Support/Omni Pane/WebView")
-            });
+        let profile = (!cfg!(test)).then(|| crate::support().join("WebView"));
         if let Some(path) = &profile {
             let _ = std::fs::create_dir_all(path);
         }

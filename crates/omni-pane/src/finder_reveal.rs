@@ -62,6 +62,18 @@ pub(crate) fn take_reveal_capture() -> Vec<PathBuf> {
     RECORDED_REVEALS.with(|slot| slot.borrow_mut().take().unwrap_or_default())
 }
 
+/// The file manager opens the folders the items are in; selecting them has no
+/// command every one of them understands.
+#[cfg(not(target_os = "macos"))]
+fn reveal_paths(paths: &[&Path]) -> bool {
+    let folders: std::collections::BTreeSet<&Path> =
+        paths.iter().filter_map(|path| path.parent()).collect();
+    folders
+        .iter()
+        .all(|folder| omni_core::external_open::open_with_default(folder).is_ok())
+}
+
+#[cfg(target_os = "macos")]
 fn reveal_paths(paths: &[&Path]) -> bool {
     use objc2::rc::Retained;
     use objc2_app_kit::NSWorkspace;
@@ -82,6 +94,7 @@ fn reveal_paths(paths: &[&Path]) -> bool {
 
 /// Reveal with the `open -R` CLI: the documented fallback when the
 /// workspace activation API is unavailable.
+#[cfg(target_os = "macos")]
 fn reveal_via_open(paths: &[&Path]) -> bool {
     std::process::Command::new("open")
         .arg("-R")
@@ -92,9 +105,14 @@ fn reveal_via_open(paths: &[&Path]) -> bool {
 
 /// Toast for a failed reveal: concise, count-aware, never silent.
 pub(crate) fn reveal_failure_message(count: usize) -> String {
+    let place = if cfg!(target_os = "macos") {
+        "Finder"
+    } else {
+        "the file manager"
+    };
     match count {
-        1 => "Couldn't reveal item in Finder".to_string(),
-        n => format!("Couldn't reveal {n} items in Finder"),
+        1 => format!("Couldn't reveal item in {place}"),
+        n => format!("Couldn't reveal {n} items in {place}"),
     }
 }
 

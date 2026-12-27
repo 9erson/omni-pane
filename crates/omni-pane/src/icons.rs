@@ -344,6 +344,17 @@ mod native {
 #[cfg(target_os = "macos")]
 pub use native::NativeIconSource;
 
+/// No icons from the system: rows keep the app's own.
+#[cfg(not(target_os = "macos"))]
+pub struct NativeIconSource;
+
+#[cfg(not(target_os = "macos"))]
+impl NativeIconSource {
+    pub fn resolve(&self, _: &IconKey) -> Option<IconBitmap> {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

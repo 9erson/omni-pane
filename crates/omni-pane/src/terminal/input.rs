@@ -9,6 +9,16 @@ pub(super) fn paste(text: &str, mode: TermMode) -> String {
     }
 }
 
+/// Whether the terminal itself answers `stroke`: with Command on macOS, else
+/// with Ctrl+Shift, as Ctrl alone belongs to the shell.
+pub(super) fn is_app_chord(stroke: &Keystroke) -> bool {
+    let m = stroke.modifiers;
+    if cfg!(target_os = "macos") {
+        return m.platform;
+    }
+    m.platform || m.control && m.shift && !m.alt && matches!(stroke.key.as_str(), "a" | "c" | "v")
+}
+
 pub(super) fn encode(stroke: &Keystroke, mode: TermMode) -> Option<String> {
     let m = stroke.modifiers;
     if m.platform {
@@ -101,6 +111,14 @@ mod tests {
             key("ctrl-left", TermMode::NONE).as_deref(),
             Some("\x1b[1;5D")
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn copy_and_paste_need_shift_so_ctrl_reaches_the_shell() {
+        let app = |s: &str| is_app_chord(&crate::commands::parse_keystroke(s).unwrap());
+        assert!(app("ctrl-shift-c") && app("ctrl-shift-v") && app("ctrl-shift-a"));
+        assert!(!app("ctrl-c") && !app("ctrl-v") && !app("ctrl-shift-left"));
     }
 
     #[test]

@@ -22,9 +22,9 @@ use omni_core::image_edit::ImageEditOp;
 use omni_core::image_markup::{MarkupItem, stroke_width_px};
 use omni_core::pdf_markup::{DEFAULT_COLOR, MarkupColor, ShapeDraft, ShapeGeometry, ShapeKind};
 use omni_core::pdf_signature::{SavedSignature, default_placement_rect};
-#[cfg(not(target_os = "macos"))]
-use omni_core::signature_store::SyntheticKeyProvider;
+#[cfg(any(target_os = "macos", test))]
 use omni_core::signature_store::{SignatureKeyProvider, SignatureStore};
+#[cfg(any(target_os = "macos", test))]
 use std::sync::Arc;
 
 /// How close a press must land to an item (in canvas pixels) to select it.
@@ -856,10 +856,13 @@ impl ImageView {
         #[cfg(target_os = "macos")]
         let provider: Arc<dyn SignatureKeyProvider> =
             Arc::new(omni_core::keychain::KeychainSignatureKeyProvider);
+        #[cfg(target_os = "macos")]
+        {
+            let store = SignatureStore::new(&crate::files::signatures_dir(), provider);
+            store.load().map_err(|err| err.to_string())
+        }
         #[cfg(not(target_os = "macos"))]
-        let provider: Arc<dyn SignatureKeyProvider> = Arc::new(SyntheticKeyProvider([0u8; 32]));
-        let store = SignatureStore::new(&crate::files::signatures_dir(), provider);
-        store.load().map_err(|err| err.to_string())
+        Err("Saved signatures need the macOS Keychain".into())
     }
 
     /// Place saved signature `index` at the image's center as one

@@ -1,10 +1,8 @@
 use anyhow::{Context, Result, ensure};
-use objc2_foundation::{NSFileManager, NSURL};
+use omni_core::file_ops;
 use std::{
     collections::HashSet,
-    ffi::CString,
     fs,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -171,8 +169,8 @@ impl Undo {
     /// Capture the inverse for a single forward operation from the identity
     /// of its produced inverse; `None` when the inverse left no item behind.
     pub(super) fn capture(inverse: Operation) -> Option<Undo> {
-        let m = inverse.source().symlink_metadata().ok()?;
-        Some(Undo(vec![UndoStep(inverse, m.dev(), m.ino())]))
+        let (dev, ino) = file_ops::identity(&inverse.source().symlink_metadata().ok()?);
+        Some(Undo(vec![UndoStep(inverse, dev, ino)]))
     }
     /// #333: one compound entry from every successful item's inverse,
     /// already in reverse forward order.
@@ -184,7 +182,7 @@ impl Undo {
         for UndoStep(op, dev, ino) in &self.0 {
             let m = op.source().symlink_metadata()?;
             ensure!(
-                (m.dev(), m.ino()) == (*dev, *ino),
+                file_ops::identity(&m) == (*dev, *ino),
                 "Item replaced since last operation"
             );
             ops.push(op.clone());
@@ -314,7 +312,8 @@ pub(super) fn run_batch(ops: Vec<Operation>) -> BatchOutcome {
         match op.run_inner() {
             Ok(Some(inverse)) => {
                 if let Some(m) = inverse.source().symlink_metadata().ok() {
-                    outcome.inverses.push(UndoStep(inverse, m.dev(), m.ino()));
+                    let (dev, ino) = file_ops::identity(&m);
+                    outcome.inverses.push(UndoStep(inverse, dev, ino));
                 }
                 outcome.succeeded.push(op);
             }
@@ -387,8 +386,6 @@ impl Operation {
     /// Execute the forward step; `Ok(Some(op))` names the inverse operation.
     fn run_inner(&self) -> Result<Option<Operation>> {
         use Operation::*;
-        let url = |p: &Path| NSURL::from_file_path(p).context("Invalid file URL");
-        let manager = NSFileManager::defaultManager();
         let inverse = match self {
             Create(p, folder) => {
                 if *folder {
@@ -410,39 +407,26 @@ impl Operation {
                     !to.try_exists()? && !to.is_symlink(),
                     "Destination already exists"
                 );
-                manager
-                    .copyItemAtURL_toURL_error(&*url(from)?, &*url(to)?)
-                    .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
+                copy_item(from, to)?;
                 Trash(to.clone())
             }
             Move(from, to) => {
-                let a = CString::new(from.as_os_str().as_bytes())?;
-                let b = CString::new(to.as_os_str().as_bytes())?;
-                // Both paths remain NUL-terminated for the call. Never replace an existing item.
-                if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } != 0 {
-                    return Err(move_error(std::io::Error::last_os_error()));
-                }
+                // Never replaces an existing item.
+                file_ops::rename_new(from, to).map_err(move_error)?;
+                #[cfg(target_os = "linux")]
+                file_ops::trash::forget(from);
                 Move(to.clone(), from.clone())
             }
             Trash(p) => {
-                let mut target = None;
-                manager
-                    .trashItemAtURL_resultingItemURL_error(&*url(p)?, Some(&mut target))
-                    .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
-                let Some(target) = target.and_then(|t| t.to_file_path()) else {
+                let Some(target) = trash_item(p)? else {
                     return Ok(None);
                 };
                 Move(target, p.clone())
             }
             #[cfg(test)]
             TrashAside(p, aside) => {
-                let a = CString::new(p.as_os_str().as_bytes())?;
-                let b = CString::new(aside.as_os_str().as_bytes())?;
-                // Both paths remain NUL-terminated for the call. Never
-                // replace an existing item — the same contract as `Move`.
-                if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } != 0 {
-                    return Err(move_error(std::io::Error::last_os_error()));
-                }
+                // Never replaces an existing item — the same contract as `Move`.
+                file_ops::rename_new(p, aside).map_err(move_error)?;
                 Move(aside.clone(), p.clone())
             }
             Batch(steps) => {
@@ -461,15 +445,57 @@ impl Operation {
                 }
             }
         };
-        Ok(Some(inverse))
+        // Removing what was made takes a trash.
+        Ok(Some(inverse).filter(|op| crate::platform::TRASH || !matches!(op, Trash(_))))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn file_url(path: &Path) -> Result<objc2::rc::Retained<objc2_foundation::NSURL>> {
+    objc2_foundation::NSURL::from_file_path(path).context("Invalid file URL")
+}
+
+#[cfg(target_os = "macos")]
+fn copy_item(from: &Path, to: &Path) -> Result<()> {
+    objc2_foundation::NSFileManager::defaultManager()
+        .copyItemAtURL_toURL_error(&*file_url(from)?, &*file_url(to)?)
+        .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_item(from: &Path, to: &Path) -> Result<()> {
+    Ok(file_ops::copy_new(from, to)?)
+}
+
+/// Move `path` to the system's trash; where it went, if the system says.
+#[cfg(target_os = "macos")]
+fn trash_item(path: &Path) -> Result<Option<PathBuf>> {
+    let mut target = None;
+    objc2_foundation::NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&*file_url(path)?, Some(&mut target))
+        .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
+    Ok(target.and_then(|t| t.to_file_path()))
+}
+
+#[cfg(target_os = "linux")]
+fn trash_item(path: &Path) -> Result<Option<PathBuf>> {
+    Ok(Some(file_ops::trash::put(path)?))
+}
+
+/// Never reached from a command: [`crate::platform::TRASH`] withholds them.
+#[cfg(windows)]
+fn trash_item(_: &Path) -> Result<Option<PathBuf>> {
+    anyhow::bail!("Omni Pane cannot move items to the Recycle Bin yet")
 }
 
 /// A move is one no-clobber rename, which can't cross volumes; say so
 /// instead of the raw errno. The source is left untouched.
 fn move_error(error: std::io::Error) -> anyhow::Error {
-    if error.raw_os_error() == Some(libc::EXDEV) {
-        anyhow::anyhow!("Can't move to another volume. Hold ⌥ while dragging to copy instead.")
+    if error.kind() == std::io::ErrorKind::CrossesDevices {
+        anyhow::anyhow!(
+            "Can't move to another volume. Hold {} while dragging to copy instead.",
+            crate::platform::glyphs("⌥").trim_end_matches('+')
+        )
     } else {
         error.into()
     }
@@ -481,7 +507,7 @@ mod tests {
 
     #[test]
     fn cross_volume_moves_explain_themselves() {
-        let message = move_error(std::io::Error::from_raw_os_error(libc::EXDEV)).to_string();
+        let message = move_error(std::io::ErrorKind::CrossesDevices.into()).to_string();
         assert!(message.contains("another volume") && message.contains("copy"));
     }
 

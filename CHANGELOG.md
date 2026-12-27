@@ -4,6 +4,10 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 
 ## Unreleased
 
+### Fixed
+
+- The notes list shows the colour a PDF highlight really has when it draws its own appearance, and refuses to recolour such a highlight instead of risking a crash (#PR)
+
 ## 2026-12-27T06:10:15Z
 
 ### Added

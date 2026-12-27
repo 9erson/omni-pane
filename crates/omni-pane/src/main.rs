@@ -1,6 +1,9 @@
 // The test binary's unwind tables exceed the 16MB that ld's compact unwind
 // format can encode; ld says so on every test build.
 #![cfg_attr(all(test, target_os = "macos"), allow(linker_messages))]
+// Code only macOS's own features reach stays compiled everywhere; the macOS
+// build still reports what nothing uses.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[cfg(test)]
 mod accessibility_app_test;
 #[cfg(test)]
@@ -31,11 +34,12 @@ mod audio_join;
 mod audio_tag_sheet;
 #[cfg(test)]
 mod batch_convert_test;
+#[cfg_attr(not(target_os = "macos"), path = "unavailable/browser.rs")]
 mod browser;
-#[cfg(not(test))]
+#[cfg(all(target_os = "macos", not(test)))]
 mod camera_native;
 // `camera_native` is its only user, so test builds would report it unused.
-#[cfg(test)]
+#[cfg(all(target_os = "macos", test))]
 use objc2_av_foundation as _;
 #[cfg(test)]
 mod clipboard_dispatch_test;
@@ -55,14 +59,14 @@ mod crash_report_test;
 #[cfg(test)]
 mod device_dispatch_test;
 mod device_import;
-#[cfg(not(test))]
+#[cfg(all(target_os = "macos", not(test)))]
 mod device_native;
 #[cfg(test)]
 mod perf_baseline_test;
 // Test builds leave the native module, and so its frameworks, out.
-#[cfg(test)]
+#[cfg(all(target_os = "macos", test))]
 use objc2_image_capture_core as _;
-#[cfg(test)]
+#[cfg(all(target_os = "macos", test))]
 use objc2_quartz as _;
 #[cfg(test)]
 mod doc_edit_test;
@@ -113,7 +117,7 @@ mod epub_selection_test;
 mod epub_text_export_test;
 #[cfg(test)]
 mod export_menu_test;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod export_pdf_test;
 mod external;
 #[cfg(test)]
@@ -128,6 +132,7 @@ mod explorer_focus_test;
 mod favorites_expansion_test;
 #[cfg(test)]
 mod favorites_sync_test;
+mod file_dialog;
 mod file_target;
 mod file_watch;
 mod files;
@@ -162,9 +167,11 @@ mod font;
 mod font_test;
 #[cfg(test)]
 mod frame_pacing_test;
+#[cfg(target_os = "macos")]
 mod gestures;
 #[cfg(test)]
 mod hidden_files_test;
+#[cfg_attr(not(target_os = "macos"), path = "unavailable/html_preview.rs")]
 mod html_preview;
 mod icons;
 #[cfg(test)]
@@ -193,7 +200,7 @@ mod jobs_test;
 mod json_tree;
 mod large_file;
 mod live_preview;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod main_thread_test;
 mod markdown;
 #[cfg(test)]
@@ -212,7 +219,9 @@ mod metadata_sheet;
 #[cfg(test)]
 mod metadata_sheet_test;
 mod model3d;
+#[cfg(target_os = "macos")]
 mod native_accessibility;
+#[cfg(target_os = "macos")]
 mod native_menu;
 mod native_overlay;
 mod offer;
@@ -232,14 +241,18 @@ mod pdf_pipeline_test;
 mod perf_wrap_test;
 #[cfg(test)]
 mod pipeline_test;
+mod platform;
 #[cfg(test)]
 mod presentation_test;
 #[cfg(test)]
 mod presets_test;
 mod presets_ui;
+#[cfg_attr(not(target_os = "macos"), path = "unavailable/print.rs")]
 mod print;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod print_dispatch_test;
+#[cfg(not(target_os = "macos"))]
+mod prompt;
 mod quit;
 mod reading;
 #[cfg(test)]
@@ -343,9 +356,13 @@ mod viewer_menu_dispatch_test;
 mod viewer_shell;
 #[cfg(test)]
 mod viewer_tooltip_test;
+#[cfg_attr(not(target_os = "macos"), path = "unavailable/web_capture.rs")]
 mod web_capture;
+#[cfg(target_os = "macos")]
 mod web_delegate;
+#[cfg_attr(not(target_os = "macos"), path = "unavailable/web_pdf.rs")]
 mod web_pdf;
+#[cfg(target_os = "macos")]
 mod webview;
 mod workspace;
 #[cfg(test)]
@@ -371,14 +388,14 @@ struct Preferences(Settings);
 impl Global for Preferences {}
 
 fn home() -> PathBuf {
-    std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+    omni_core::app_paths::home()
 }
 /// The app's data folder. Every file the app keeps of its own lives under it,
 /// so a new store must build its path from here rather than from the home
 /// folder.
 #[cfg(not(test))]
 fn support() -> PathBuf {
-    home().join("Library/Application Support/Omni Pane")
+    omni_core::app_paths::support_dir()
 }
 /// Test builds never resolve to the real data folder: each test thread gets a
 /// temp folder of its own, removed when the thread ends.
@@ -574,11 +591,15 @@ fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App)
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(460.), px(280.))),
+        // The title strip is the title bar on macOS. Elsewhere the system
+        // draws its own above it.
         titlebar: Some(TitlebarOptions {
             title: Some("Omni Pane".into()),
-            appears_transparent: true,
+            appears_transparent: cfg!(target_os = "macos"),
             traffic_light_position: Some(point(px(12.), px(9.))),
         }),
+        window_decorations: Some(WindowDecorations::Server),
+        app_id: Some("omni-pane".into()),
         // Playback and streaming output keep their frame rate in a window
         // that is not in front.
         inactive_frame_interval: None,
@@ -588,7 +609,7 @@ fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App)
     };
     let opening = cx.open_window(options, move |window, cx| {
         // GPUI test windows panic on raw window access.
-        #[cfg(not(test))]
+        #[cfg(all(target_os = "macos", not(test)))]
         if let Some(view) = ui::native_window_view(window) {
             native_accessibility::keep_embedded_views(view);
         }
@@ -672,6 +693,7 @@ fn main() {
     omni_core::epub_write::set_docx_reader(docx::read_text_model);
     let application =
         Application::with_platform(gpui_platform::current_platform(false)).with_assets(AppAssets);
+    #[cfg(target_os = "macos")]
     quit::install_delegate_hook();
     let (tx, rx) = smol::channel::unbounded();
     application.on_open_urls(move |urls| {
@@ -690,6 +712,8 @@ fn main() {
         let app_launch = omni_core::workflow::span("app_launch");
         quit::attach(cx);
         gpui_component::init(cx);
+        #[cfg(not(target_os = "macos"))]
+        prompt::install(cx);
         Theme::sync_system_appearance(None, cx);
         let (settings, settings_problem) = match Settings::load(&settings_file()) {
             Ok(settings) => (settings, None),

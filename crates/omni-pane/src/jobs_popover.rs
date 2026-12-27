@@ -356,7 +356,7 @@ fn render_outcome_row(
                             action_button(
                                 format!("job-outcome-reveal-{raw_id}-{index}"),
                                 format!("job-outcome-reveal-{index}"),
-                                "Reveal in Finder",
+                                crate::platform::REVEAL_IN_FILE_MANAGER,
                                 cx,
                             )
                             .on_press(cx.listener(
@@ -532,7 +532,7 @@ fn render_job_row(job: JobSnapshot, cx: &Context<Workspace>) -> AnyElement {
             action_button(
                 format!("jobs-reveal-{raw_id}"),
                 "jobs-popover-reveal".into(),
-                "Reveal in Finder",
+                crate::platform::REVEAL_IN_FILE_MANAGER,
                 cx,
             )
             .on_press(cx.listener(move |this, _, w, cx| {

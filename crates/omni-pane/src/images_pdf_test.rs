@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use gpui::{AppContext as _, Entity, TestAppContext};
 use gpui_component::Root;
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
 use omni_core::Store;
 use omni_core::images_to_pdf::{self, Layout};
@@ -116,6 +117,7 @@ fn a_selection_is_ordered_and_written_beside_the_images_without_clobbering(
     assert_eq!(image::image_dimensions(root.join("a.png")).unwrap(), (6, 4));
 }
 
+#[cfg(target_os = "macos")]
 /// A JPEG stored red-left, blue-right with EXIF orientation 6 shows red on top.
 pub(crate) fn reopened(_: MainThreadMarker) {
     let dir = tempfile::tempdir().unwrap();
@@ -153,6 +155,7 @@ pub(crate) fn reopened(_: MainThreadMarker) {
     assert!(bottom[2] > 200 && bottom[0] < 60, "{bottom:?}");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn images_pdf_reopens_upright_in_pdfium() {
     crate::main_thread_test::on_main_thread("images_pdf_pdfium");

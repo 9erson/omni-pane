@@ -81,6 +81,36 @@ pub(super) fn visible_box(page: &PdfPage<'_>) -> Result<(f64, f64, f64, f64), St
     Ok(box_points(&rect.bounds))
 }
 
+/// The colour an annotation shows.
+///
+/// pdfium-render's own `stroke_color` must not be asked once an annotation has
+/// an appearance stream: it then passes the annotation to PDFium as if it were
+/// a page object, which reads foreign memory and crashes on Linux. The colour
+/// of what the stream draws is the one on the page anyway.
+fn annotation_color(annotation: &PdfPageAnnotation<'_>) -> Option<MarkupColor> {
+    let objects = annotation.objects();
+    let color = if objects.is_empty() {
+        annotation.stroke_color().ok()?
+    } else {
+        objects
+            .iter()
+            .filter_map(|object| {
+                let path = object.as_path_object()?;
+                // A highlight is filled, and a line is stroked.
+                match path.is_stroked() {
+                    Ok(true) => path.stroke_color().ok(),
+                    _ => path.fill_color().ok(),
+                }
+            })
+            .next()?
+    };
+    Some(MarkupColor {
+        r: color.red(),
+        g: color.green(),
+        b: color.blue(),
+    })
+}
+
 /// Extract every markup annotation in the document for the Highlights &
 /// Notes sidebar (#442). Long documents are honestly truncated: the walk
 /// stops at the first 512 pages or 1024 annotations it sees.
@@ -102,14 +132,7 @@ pub(super) fn extract_annotations_in_worker(doc: &PdfDocument<'_>) -> Vec<Annota
                 PdfPageAnnotationType::Text => MarkupKind::Note,
                 _ => continue,
             };
-            let color = annotation
-                .stroke_color()
-                .map(|c| MarkupColor {
-                    r: c.red(),
-                    g: c.green(),
-                    b: c.blue(),
-                })
-                .unwrap_or(DEFAULT_COLOR);
+            let color = annotation_color(&annotation).unwrap_or(DEFAULT_COLOR);
             out.push(AnnotationInfo {
                 page: i as u32,
                 index: index as u32,
@@ -274,6 +297,11 @@ pub(super) fn apply_annotation_edit(
             let mut annotation = annotations
                 .get(*index as usize)
                 .map_err(|_| "The annotation is gone — reopen the document".to_owned())?;
+            // See `annotation_color`: with an appearance stream this would
+            // write to foreign memory.
+            if !annotation.objects().is_empty() {
+                return Err("This annotation draws its own colour, which cannot be changed".into());
+            }
             annotation
                 .set_stroke_color(pdf_color(*color))
                 .map_err(|_| "Cannot recolor the annotation".to_owned())

@@ -501,6 +501,7 @@ impl Builder<'_> {
                 .views
                 .iter()
                 .enumerate()
+                .filter(|(_, view)| crate::platform::offers(&view.command))
                 .map(|(index, view)| ViewOption {
                     label: view.label,
                     icon: view.icon,

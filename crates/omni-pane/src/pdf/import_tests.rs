@@ -164,6 +164,7 @@ fn a_failed_import_save_keeps_the_edited_document(cx: &mut TestAppContext) {
     omni_core::clipboard_import::remove_staged(&staged);
 }
 
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn printing_an_edited_pdf_prints_the_edits(cx: &mut TestAppContext) {
     let Some(mut import) = Import::edited(cx) else {

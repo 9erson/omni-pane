@@ -14,7 +14,9 @@
 //! explicit per-session in-dialog consent before this module is ever
 //! called. Only the user's own card is read.
 
-use omni_core::pdf_forms::{AutofillKind, AutofillSuggestion};
+#[cfg(any(target_os = "macos", test))]
+use omni_core::pdf_forms::AutofillKind;
+use omni_core::pdf_forms::AutofillSuggestion;
 
 /// Whether a request can still change the authorization state (not yet
 /// permanently denied or restricted). Non-macOS builds answer `false`.

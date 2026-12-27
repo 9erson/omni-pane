@@ -91,12 +91,15 @@ impl PdfView {
     }
 
     fn pick_interleave_file(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose the even pages".into()),
-        });
+        let chosen = crate::file_dialog::paths(
+            cx,
+            gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Choose the even pages".into()),
+            },
+        );
         cx.spawn_in(w, async move |weak, cx| {
             if let Ok(Ok(Some(paths))) = chosen.await
                 && let Some(path) = paths.into_iter().next()

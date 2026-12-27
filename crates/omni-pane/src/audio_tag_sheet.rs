@@ -386,12 +386,15 @@ impl Workspace {
         let Some(id) = self.audio_tag_sheet().map(|s| s.id) else {
             return;
         };
-        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Use as Cover".into()),
-        });
+        let chosen = crate::file_dialog::paths(
+            cx,
+            gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Use as Cover".into()),
+            },
+        );
         cx.spawn_in(window, async move |weak, cx| {
             let Ok(Ok(Some(paths))) = chosen.await else {
                 return;

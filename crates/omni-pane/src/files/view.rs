@@ -42,6 +42,8 @@ use omni_core::explorer_row_style::{accessible_row_name, position_in_set};
 use omni_core::favorites::RowSection;
 use omni_core::marquee::{marquee_drag_started, marquee_row_range};
 use omni_core::pane_menu::MenuDescriptor;
+#[cfg(not(target_os = "macos"))]
+use omni_core::pane_menu::MenuEntry;
 use omni_core::row_click::{
     ClickPhase, RowClickOutcome, RowKind, RowModifiers, RowSurface, row_click_outcome,
 };
@@ -596,7 +598,7 @@ impl Files {
         // table so previews and navigation never fire.
         if !self.rows.is_empty() {
             let selectable = super::listing::selectable_paths(&self.rows);
-            let extended = if k.modifiers.shift && !k.modifiers.platform {
+            let extended = if k.modifiers.shift && !crate::platform::secondary(&k.modifiers) {
                 match k.key.as_str() {
                     "up" => {
                         self.selection.extend_step(-1, &selectable);
@@ -634,7 +636,7 @@ impl Files {
                 cx.stop_propagation();
                 return;
             }
-            if k.modifiers.platform && k.key == "a" {
+            if crate::platform::secondary(&k.modifiers) && k.key == "a" {
                 self.selection.select_all(&selectable);
                 self.selected = self.selection.primary().map(Path::to_path_buf);
                 self.sync_collapse_section();
@@ -655,7 +657,7 @@ impl Files {
         // Explorer & Files section cannot drift. ⌘↑ keeps its own history
         // guard; with no history it falls through to selection movement.
         let cmd = crate::shortcuts_sheet::lookup_explorer_shortcut(
-            k.modifiers.platform,
+            crate::platform::secondary(&k.modifiers),
             k.modifiers.shift,
             k.modifiers.alt,
             k.key.as_str(),
@@ -688,7 +690,9 @@ impl Files {
             } else {
                 RowSurface::DirectoryTab
             };
-            let plain = !k.modifiers.platform && !k.modifiers.control && !k.modifiers.alt;
+            let plain = !crate::platform::secondary(&k.modifiers)
+                && !crate::platform::mac_control(&k.modifiers)
+                && !k.modifiers.alt;
             let key = match k.key.as_str() {
                 key if plain => match key {
                     "up" => Some(omni_core::explorer_keyboard::NavKey::Up),
@@ -701,8 +705,8 @@ impl Files {
                     _ => None,
                 },
                 "down"
-                    if k.modifiers.platform
-                        && !k.modifiers.control
+                    if crate::platform::secondary(&k.modifiers)
+                        && !crate::platform::mac_control(&k.modifiers)
                         && !k.modifiers.alt
                         && !k.modifiers.shift =>
                 {
@@ -952,19 +956,21 @@ impl Files {
                 let weak = weak.clone();
                 let target = p.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Show in Finder").on_click(move |_, w, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.dispatch_explicit(
-                                crate::commands::Command::ShowInFinder,
-                                this.menu_targets(&target),
-                                w,
-                                cx,
-                            );
-                        });
-                    }),
+                    PopupMenuItem::new(crate::platform::SHOW_IN_FILE_MANAGER).on_click(
+                        move |_, w, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.dispatch_explicit(
+                                    crate::commands::Command::ShowInFinder,
+                                    this.menu_targets(&target),
+                                    w,
+                                    cx,
+                                );
+                            });
+                        },
+                    ),
                 );
             }
-            if !background {
+            if !background && crate::platform::TRASH {
                 let weak = weak.clone();
                 let target = p.clone();
                 menu = menu
@@ -1425,10 +1431,10 @@ impl Files {
                     // click, never a plain left-click: select + focus the
                     // row and open its menu; no preview, navigation or drag.
                     let pointer_mods = PointerModifiers {
-                        control: e.modifiers.control,
+                        control: crate::platform::mac_control(&e.modifiers),
                         shift: e.modifiers.shift,
                         alt: e.modifiers.alt,
-                        platform: e.modifiers.platform,
+                        platform: crate::platform::secondary(&e.modifiers),
                     };
                     if classify_secondary_click(PointerButton::Left, pointer_mods)
                         == SecondaryClick::Yes
@@ -1447,7 +1453,7 @@ impl Files {
                     // navigates. Plain clicks keep the row-click outcomes.
                     {
                         let selectable = super::listing::selectable_paths(&this.rows);
-                        if e.modifiers.platform {
+                        if crate::platform::secondary(&e.modifiers) {
                             this.selection.toggle(&p, &selectable);
                             this.selected = this.selection.primary().map(Path::to_path_buf);
                             // #358: toggling down to one row re-syncs the mirror.
@@ -1493,7 +1499,7 @@ impl Files {
                         RowKind::File
                     };
                     let mods = RowModifiers {
-                        platform: e.modifiers.platform,
+                        platform: crate::platform::secondary(&e.modifiers),
                         shift: e.modifiers.shift,
                     };
                     match row_click_outcome(
@@ -1530,10 +1536,10 @@ impl Files {
             .on_click(cx.listener(move |_this, e: &ClickEvent, _, cx| {
                 // #304: a secondary click's completion must never preview.
                 let pointer_mods = PointerModifiers {
-                    control: e.modifiers().control,
+                    control: crate::platform::mac_control(&e.modifiers()),
                     shift: e.modifiers().shift,
                     alt: e.modifiers().alt,
-                    platform: e.modifiers().platform,
+                    platform: crate::platform::secondary(&e.modifiers()),
                 };
                 if classify_secondary_click(PointerButton::Left, pointer_mods)
                     == SecondaryClick::Yes
@@ -1552,7 +1558,7 @@ impl Files {
                     RowKind::File
                 };
                 let mods = RowModifiers {
-                    platform: e.modifiers().platform,
+                    platform: crate::platform::secondary(&e.modifiers()),
                     shift: e.modifiers().shift,
                 };
                 if row_click_outcome(
@@ -1746,10 +1752,20 @@ impl Files {
         }
         // The 16pt slot is always reserved so async icon arrival (#263)
         // never shifts layout mid-load.
-        let icon_slot = div()
-            .size(px(16.))
-            .flex_shrink_0()
-            .when_some(icon, |s, icon| s.child(img(icon).size(px(16.))));
+        let icon_slot = div().size(px(16.)).flex_shrink_0().map(|s| match icon {
+            Some(icon) => s.child(img(icon).size(px(16.))),
+            // macOS's own icon is on its way; elsewhere there is none.
+            None if cfg!(target_os = "macos") => s,
+            None => s.child(
+                Icon::new(if row.folder {
+                    IconName::Folder
+                } else {
+                    IconName::File
+                })
+                .size(px(14.))
+                .text_color(cx.theme().muted_foreground),
+            ),
+        });
         // #266: single-line ellipsis truncation stays for narrow widths, and
         // the tooltip carries the complete untruncated case-exact filename.
         // Header rows and `Empty` placeholders returned above, so only
@@ -2309,12 +2325,24 @@ impl Files {
     /// AppKit at the pointer on macOS, the guarded GPUI popup elsewhere.
     fn present_explorer_menu(
         &mut self,
-        descriptor: MenuDescriptor<ExplorerMenuAction>,
+        mut descriptor: MenuDescriptor<ExplorerMenuAction>,
         p: &Path,
         at: Point<Pixels>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        descriptor.retain(|action| {
+            use crate::commands::Command as WorkspaceCommand;
+            let command = match action {
+                ExplorerMenuAction::OpenWithApp(_) | ExplorerMenuAction::OpenWithOther => {
+                    WorkspaceCommand::OpenWith
+                }
+                ExplorerMenuAction::Share => WorkspaceCommand::Share,
+                ExplorerMenuAction::MoveToTrash => WorkspaceCommand::DeleteFile,
+                _ => return true,
+            };
+            crate::platform::offers(&command)
+        });
         #[cfg(target_os = "macos")]
         {
             // Present the popup from a spawned task that yields once and
@@ -2381,6 +2409,7 @@ impl Files {
                         // greys in place and never presents its children.
                         MenuEntry::Submenu(sub) => {
                             let rows = sub.items.clone();
+                            let (target, weak) = (target.clone(), weak.clone());
                             menu.submenu(sub.label.clone(), w, cx, move |sub_menu, _, _| {
                                 let mut m = sub_menu;
                                 for item in &rows {
@@ -2404,7 +2433,7 @@ impl Files {
             };
             let menu = PopupMenu::build(w, cx, builder);
             self.ctrl_menu_dismiss = Some(cx.subscribe(&menu, {
-                move |this, _, _: &DismissEvent, cx| {
+                move |this, _, _: &gpui::DismissEvent, cx| {
                     this.ctrl_menu = None;
                     this.ctrl_menu_dismiss = None;
                     cx.notify();
@@ -2963,7 +2992,12 @@ impl Files {
                     .when(self.creation_menu_open(), |s| {
                         crate::ui::selected_surface(s, cx)
                     })
-                    .child("＋")
+                    .child(if cfg!(target_os = "macos") {
+                        "＋"
+                    } else {
+                        // Few fonts elsewhere have the wide one.
+                        "+"
+                    })
                     .on_click(open_creation)
                     .tooltip(move |window, cx| {
                         gpui_component::tooltip::Tooltip::new("Create").build(window, cx)
@@ -3110,10 +3144,10 @@ impl Files {
                                     MouseButton::Left,
                                     cx.listener(move |this, e: &MouseDownEvent, w, cx| {
                                         let pointer_mods = PointerModifiers {
-                                            control: e.modifiers.control,
+                                            control: crate::platform::mac_control(&e.modifiers),
                                             shift: e.modifiers.shift,
                                             alt: e.modifiers.alt,
-                                            platform: e.modifiers.platform,
+                                            platform: crate::platform::secondary(&e.modifiers),
                                         };
                                         if classify_secondary_click(
                                             PointerButton::Left,
@@ -3734,10 +3768,10 @@ impl Render for Files {
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
                     // #304: Control-left-click is a secondary click on macOS.
                     let pointer_mods = PointerModifiers {
-                        control: e.modifiers.control,
+                        control: crate::platform::mac_control(&e.modifiers),
                         shift: e.modifiers.shift,
                         alt: e.modifiers.alt,
-                        platform: e.modifiers.platform,
+                        platform: crate::platform::secondary(&e.modifiers),
                     };
                     if classify_secondary_click(PointerButton::Left, pointer_mods)
                         == SecondaryClick::Yes
@@ -3769,10 +3803,10 @@ impl Render for Files {
                     MouseButton::Left,
                     cx.listener(|this, e: &MouseDownEvent, w, cx| {
                         let pointer_mods = PointerModifiers {
-                            control: e.modifiers.control,
+                            control: crate::platform::mac_control(&e.modifiers),
                             shift: e.modifiers.shift,
                             alt: e.modifiers.alt,
-                            platform: e.modifiers.platform,
+                            platform: crate::platform::secondary(&e.modifiers),
                         };
                         if classify_secondary_click(PointerButton::Left, pointer_mods)
                             == SecondaryClick::Yes
@@ -3796,7 +3830,7 @@ impl Render for Files {
                             start_x: f32::from(e.position.x - b.left()),
                             current_x: f32::from(e.position.x - b.left()),
                             viewport_top,
-                            additive: e.modifiers.platform || e.modifiers.shift,
+                            additive: crate::platform::secondary(&e.modifiers) || e.modifiers.shift,
                             baseline: this.selection.ordered_selected(&selectable),
                             active: false,
                         });
@@ -3940,7 +3974,7 @@ fn explorer_menu_hint(
         hint.push_str(&key_glyph(key));
         Some(hint)
     };
-    match action {
+    let hint = match action {
         ExplorerMenuAction::CopyPath => {
             crate::commands::resolved_shortcut(WorkspaceCommand::CopyPath, w)
                 .or_else(|| default.map(str::to_string))
@@ -3971,7 +4005,8 @@ fn explorer_menu_hint(
             display(false, false, "space").or_else(|| default.map(str::to_string))
         }
         _ => default.map(str::to_string),
-    }
+    };
+    hint.map(|hint| crate::platform::glyphs(&hint))
 }
 
 /// One directory-column border: interior (to the right of `left`) or the

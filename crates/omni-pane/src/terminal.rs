@@ -1,12 +1,13 @@
 mod input;
 mod paint;
 mod session;
+mod shell;
 
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use gpui::Role;
 use gpui_component::live_region::LiveRegion;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
-use std::{env, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use alacritty_terminal::{
     event::{Event, WindowSize},
@@ -58,10 +59,7 @@ impl Terminal {
             events: None,
             monitor: None,
             cwd,
-            shell: env::var("SHELL")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "/bin/zsh".into()),
+            shell: shell::default_program(),
             title: String::new(),
             busy: false,
             exit: None,
@@ -355,7 +353,7 @@ impl Terminal {
         let Some(session) = &self.session else { return };
         let stroke = &event.keystroke;
         let mode = *session.grid.lock().mode();
-        let text = if stroke.modifiers.platform {
+        let text = if input::is_app_chord(stroke) {
             match stroke.key.as_str() {
                 "c" => {
                     if let Some(text) = session.grid.lock().selection_to_string() {

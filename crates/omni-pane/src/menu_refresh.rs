@@ -81,7 +81,6 @@ pub(crate) fn refresh(targets: &[FileTarget]) -> bool {
 
 /// A snapshot of the cached `Open With` rows for menu rendering. Empty
 /// when no applicable target is cached, so the OS disables the submenu.
-#[cfg(target_os = "macos")]
 pub(crate) fn cached_rows() -> Vec<SubmenuItem> {
     MENU_STATE
         .lock()

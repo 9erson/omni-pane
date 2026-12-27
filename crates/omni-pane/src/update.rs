@@ -114,6 +114,9 @@ const TOAST_MS: u64 = 10_000;
 
 /// Start the daily automatic check, once the first window is up.
 pub(crate) fn schedule(cx: &mut gpui::AsyncApp) -> gpui::Task<()> {
+    if !crate::platform::offers(&crate::commands::Command::CheckForUpdates) {
+        return gpui::Task::ready(());
+    }
     cx.spawn(async move |cx| {
         loop {
             cx.update(tick);

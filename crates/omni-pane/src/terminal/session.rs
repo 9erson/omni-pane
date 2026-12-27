@@ -1,8 +1,7 @@
+#[cfg(unix)]
+use std::{cell::Cell, fs::File, os::fd::AsRawFd};
 use std::{
-    cell::Cell,
-    fs::File,
     io,
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -57,11 +56,13 @@ impl Dimensions for Size {
 pub(super) struct Session {
     pub grid: Arc<FairMutex<Term<Listener>>>,
     sender: EventLoopSender,
-    pid: libc::pid_t,
+    pid: u32,
+    #[cfg(unix)]
     master: File,
     /// The shell was seen waiting in its own line editor, so a terminal in
     /// line mode means it is running something. Shells without a line editor
     /// (dash, plain ksh) never set this.
+    #[cfg(unix)]
     edits_lines: Cell<bool>,
 }
 
@@ -74,8 +75,9 @@ impl Session {
                 format!("Directory unavailable: {}", cwd.display()),
             ));
         }
+        let shell = super::shell::command(shell);
         let options = tty::Options {
-            shell: Some(tty::Shell::new(shell.to_owned(), vec!["-l".into()])),
+            shell: Some(tty::Shell::new(shell.program, shell.args)),
             working_directory: Some(cwd.to_owned()),
             env: [
                 ("TERM".into(), "xterm-256color".into()),
@@ -86,8 +88,10 @@ impl Session {
             ..Default::default()
         };
         let pty = tty::new(&options, size.0, 0)?;
-        let pid = pty.child().id() as libc::pid_t;
-        let master = pty.file().try_clone()?;
+        #[cfg(unix)]
+        let (pid, master) = (pty.child().id(), pty.file().try_clone()?);
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map_or(0, |pid| pid.get());
         let (tx, rx) = channel::unbounded();
         let listener = Listener(tx);
         let config = Config {
@@ -104,7 +108,9 @@ impl Session {
                 grid,
                 sender,
                 pid,
+                #[cfg(unix)]
                 master,
+                #[cfg(unix)]
                 edits_lines: Cell::new(false),
             },
             rx,
@@ -120,7 +126,7 @@ impl Session {
         let _ = self.sender.send(Msg::Resize(size.0));
     }
 
-    pub(super) fn pid(&self) -> libc::pid_t {
+    pub(super) fn pid(&self) -> u32 {
         self.pid
     }
     /// Whether closing would interrupt something. A command the shell started
@@ -130,13 +136,14 @@ impl Session {
     /// off to edit at the prompt and back on to run what was entered.
     ///
     /// Call regularly: it also learns whether this shell edits lines.
+    #[cfg(unix)]
     pub fn busy(&self) -> bool {
         // SAFETY: self retains this descriptor until after the call.
         let foreground = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
         if foreground <= 0 {
             return false;
         }
-        if foreground != self.pid {
+        if u32::try_from(foreground) != Ok(self.pid) {
             return true;
         }
         match self.line_mode() {
@@ -149,7 +156,35 @@ impl Session {
         }
     }
 
+    /// Whether closing would interrupt a program the shell started. What the
+    /// shell runs itself, such as a loop, cannot be told from its prompt.
+    #[cfg(windows)]
+    pub fn busy(&self) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+        // SAFETY: the handle is checked and closed, and the entry is a live
+        // local that states its own size.
+        unsafe {
+            let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if all == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            let mut found = Process32FirstW(all, &mut entry) != 0;
+            while found && entry.th32ParentProcessID != self.pid {
+                found = Process32NextW(all, &mut entry) != 0;
+            }
+            CloseHandle(all);
+            found
+        }
+    }
+
     /// Whether the terminal hands over input a line at a time.
+    #[cfg(unix)]
     fn line_mode(&self) -> Option<bool> {
         let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
         // SAFETY: self retains the descriptor, and `modes` is read only when
@@ -169,7 +204,7 @@ impl Session {
         // Read the fixed-size path only after a complete result.
         let bytes = unsafe {
             libc::proc_pidinfo(
-                self.pid,
+                self.pid as libc::pid_t,
                 libc::PROC_PIDVNODEPATHINFO,
                 0,
                 info.as_mut_ptr().cast(),
@@ -191,7 +226,13 @@ impl Session {
         (!path.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(&path)))
     }
 
-    #[cfg(not(target_os = "macos"))]
+    /// Windows does not say; the tab keeps the folder it started in.
+    #[cfg(windows)]
+    pub fn cwd(&self) -> Option<PathBuf> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn cwd(&self) -> Option<PathBuf> {
         std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()
     }

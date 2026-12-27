@@ -13,6 +13,20 @@ The Cargo workspace contains two crates. The responsibilities below guide implem
   A viewer always saves from the parts it first loaded, so sources and undo history stay valid across saves.
 - `omni-pane` integrates GPUI 0.3.0 (started through `gpui_platform`), GPUI Component 1.1.0 and the Lucide assets of `gpui-kit-assets` 1.1.0 with macOS, all pinned exactly. Accessibility is on; see [Accessibility](#accessibility). Window opening is asynchronous, so startup opens restored windows one after another and only then the files it was asked for. It owns rendering, input, native dialogs, file access and persistence.
 
+## Platforms
+
+macOS is the reference; Linux and Windows get what works there ([platform support](platforms.md)). Three places decide the difference:
+
+- `omni-pane::platform` answers which commands exist (`offers`), which keys run them and how keys are written, for a `Platform` given as input, so tests cover every platform from any host. The shortcut tables in `command_registry` are written for macOS; read them through `platform::global_shortcuts`, `editor_shortcuts` and `context_bindings`, which turn Command into Ctrl and drop withheld commands. A default that already used Ctrl and would now share a key moves (`default_key`). A user's own shortcut is used as written.
+- A command that cannot work is offered nowhere: the command gate, menus, toolbars, the cheatsheet and Settings all ask `platform::offers`, and dispatch refuses it as a last resort. Never add a command that only fails off macOS.
+- Modules made of Apple frameworks are compiled on macOS only. Where other code names their types, `src/unavailable/` holds a stand-in with the same interface that is never reached.
+
+A focused terminal keeps Ctrl chords for its shell: off macOS each such default gets a null binding in the `Terminal` context, and Ctrl+Shift+K opens the palette there.
+
+`omni_core::file_ops` does what `NSFileManager` does on macOS: rename and copy without ever replacing anything, and move to the FreeDesktop.org trash by renaming only, so a failure leaves the item where it was. `omni-pane::file_dialog` wraps the system's file dialogs and reports a missing desktop portal. `omni-pane::prompt` draws questions where the system has no alerts.
+
+An annotation with an appearance stream must not be asked for `stroke_color` or given one through pdfium-render: it hands PDFium the wrong kind of object. Use `pdf::markup::annotation_color`.
+
 ## Presentation tools across viewers
 
 `presentation` holds the GPUI-free half of the cross-viewer presentation tools (#462): the Viewer Canvas Background palette, the 100% Scale Definition (pixel vs printout, through a display's backing scale and measured points-per-inch, with the image's recorded DPI read header-only from EXIF/TIFF, PNG `pHYs` or JPEG JFIF), the slideshow's page/item stepping and slide placement, and the loupe's sampling rectangle.
@@ -592,7 +606,7 @@ Use TOML for editable local preferences (`Settings` in `omni-core`) and SQLite f
 
 Session persistence keeps a JSON fallback file beside the SQLite database, written before each row update: on load the fallback wins when the committed row carries no recovery drafts but the fallback does, and an unreadable database is quarantined (renamed aside, never deleted) with sessions continuing in memory while recovery drafts keep writing. Opening the database compacts it when a large draft left over a mebibyte unused. Avoid speculative plugin hosts.
 
-Every file the app keeps of its own (settings, presets, session database, favorites, Explorer state, reader preferences, signatures, logs, unsaved imports) lives under `~/Library/Application Support/Omni Pane`, and `omni-pane` builds those paths from one function, `support()`. In test builds it returns a temporary folder per test thread, so a test that redirects nothing still cannot reach the user's data.
+Every file the app keeps of its own (settings, presets, session database, favorites, Explorer state, reader preferences, signatures, logs, unsaved imports) lives under the data folder of `omni_core::app_paths` (`~/Library/Application Support/Omni Pane` on macOS, `$XDG_DATA_HOME/Omni Pane` or `~/.local/share/Omni Pane` on Linux, `%APPDATA%\Omni Pane` on Windows), and `omni-pane` builds those paths from one function, `support()`. In test builds it returns a temporary folder per test thread, so a test that redirects nothing still cannot reach the user's data.
 
 ## Spreadsheets: grid editing
 

@@ -395,6 +395,7 @@ fn sheet_doc_zoom_commands_are_noops_on_non_matching_tabs(cx: &mut TestAppContex
     std::fs::remove_dir_all(dir).ok();
 }
 
+#[cfg(target_os = "macos")]
 /// One AppKit pinch event is one zoom step: 100% × 1.25, not 156% (#675).
 #[gpui::test]
 fn one_pinch_event_zooms_once_and_smart_magnify_resets(cx: &mut TestAppContext) {

@@ -198,12 +198,15 @@ impl PdfView {
     }
 
     fn choose_certificate(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose Certificate".into()),
-        });
+        let paths = crate::file_dialog::paths(
+            cx,
+            PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Choose Certificate".into()),
+            },
+        );
         cx.spawn(async move |weak, cx| {
             let Ok(Ok(Some(mut paths))) = paths.await else {
                 return;

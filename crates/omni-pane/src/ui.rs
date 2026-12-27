@@ -45,6 +45,7 @@ pub(crate) fn labeled_button(id: impl Into<gpui::ElementId>, size: gpui_componen
 
 /// The GPUI window's underlying NSView, used to reach the host `NSWindow`
 /// for native AppKit popup presentation.
+#[cfg(target_os = "macos")]
 pub(crate) fn native_window_view(window: &Window) -> Option<&objc2_app_kit::NSView> {
     use raw_window_handle::RawWindowHandle;
     let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
@@ -2210,7 +2211,11 @@ impl Render for Workspace {
                                 .gap_1()
                                 .child(button(
                                     "inspector-action-finder",
-                                    "Finder",
+                                    if cfg!(target_os = "macos") {
+                                        "Finder"
+                                    } else {
+                                        "Folder"
+                                    },
                                     Command::ShowInFinder,
                                     target.clone(),
                                 ))
@@ -2220,12 +2225,14 @@ impl Render for Workspace {
                                     Command::QuickLook,
                                     target.clone(),
                                 ))
-                                .child(button(
-                                    "inspector-action-trash",
-                                    "Trash",
-                                    Command::DeleteFile,
-                                    target,
-                                ))
+                                .children(crate::platform::TRASH.then(|| {
+                                    button(
+                                        "inspector-action-trash",
+                                        "Trash",
+                                        Command::DeleteFile,
+                                        target,
+                                    )
+                                }))
                         });
                         d.child(self.sidebar_grip(false, cx)).child(
                             div()
@@ -2775,8 +2782,9 @@ impl Workspace {
             .border_color(cx.theme().border)
             .window_control_area(WindowControlArea::Drag)
             // 78px clears the macOS traffic lights (three 12px buttons plus
-            // their spacing in the default title-bar inset).
-            .pl(px(78.))
+            // their spacing in the default title-bar inset). Other systems
+            // draw their controls in a title bar of their own.
+            .pl(px(if cfg!(target_os = "macos") { 78. } else { 6. }))
             .pr(px(6.))
             .on_click(cx.listener(Self::on_title_strip_click))
             // Buttons isolate their mouse-down from the drag-marked strip so

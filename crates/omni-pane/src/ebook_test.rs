@@ -149,6 +149,7 @@ fn comics_page_read_only_and_export(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read(h.dir.path().join("a.cbz")).unwrap(), bytes);
 }
 
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn markdown_exports_as_epub_and_the_book_exports_rich_pdf(cx: &mut TestAppContext) {
     let h = harness(

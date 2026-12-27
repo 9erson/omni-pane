@@ -684,8 +684,12 @@ pub(crate) fn system_font() -> Option<&'static ab_glyph::FontVec> {
             "/System/Library/Fonts/Helvetica.ttc",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ];
-        for path in candidates {
-            if let Ok(bytes) = std::fs::read(path) {
+        let files = candidates.iter().map(|path| std::fs::read(path).ok());
+        let named = ["Arial.ttf", "Arial Unicode.ttf"]
+            .iter()
+            .map(|file| crate::system_fonts::read(file));
+        for bytes in files.chain(named) {
+            if let Some(bytes) = bytes {
                 // Collections (.ttc) take face index 0; plain faces ignore it.
                 if let Ok(font) = ab_glyph::FontVec::try_from_vec_and_index(bytes, 0) {
                     return Some(&*Box::leak(Box::new(font)));

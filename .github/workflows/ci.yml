@@ -83,5 +83,14 @@ jobs:
             target
           key: ci-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: ci-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Install the Linux build packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Build omni-core
         run: cargo build --locked -p omni-core --target ${{ matrix.target }}
+      - name: Build the app
+        if: runner.os == 'Linux'
+        run: cargo build --locked -p omni-pane --target ${{ matrix.target }}

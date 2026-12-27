@@ -322,26 +322,32 @@ impl ErrorTab {
             None,
             None,
             &self.reason,
-            vec![
-                retry_button.into_any_element(),
-                crate::ui::labeled_button("viewer-reveal", gpui_component::Size::Small)
-                    .label("Show in Finder")
-                    .debug_selector(|| "viewer-reveal".into())
-                    .on_click({
-                        let run_for = run_for.clone();
-                        move |_, window, cx| {
-                            run_for(crate::commands::Command::ShowInFinder, window, cx)
-                        }
-                    })
-                    .into_any_element(),
-                crate::ui::labeled_button("viewer-open-with", gpui_component::Size::Small)
-                    .label("Open With…")
-                    .debug_selector(|| "viewer-open-with".into())
-                    .on_click(move |_, window, cx| {
-                        run_for(crate::commands::Command::OpenWith, window, cx)
-                    })
-                    .into_any_element(),
-            ],
+            {
+                let mut actions = vec![
+                    retry_button.into_any_element(),
+                    crate::ui::labeled_button("viewer-reveal", gpui_component::Size::Small)
+                        .label(crate::platform::SHOW_IN_FILE_MANAGER)
+                        .debug_selector(|| "viewer-reveal".into())
+                        .on_click({
+                            let run_for = run_for.clone();
+                            move |_, window, cx| {
+                                run_for(crate::commands::Command::ShowInFinder, window, cx)
+                            }
+                        })
+                        .into_any_element(),
+                    crate::ui::labeled_button("viewer-open-with", gpui_component::Size::Small)
+                        .label("Open With…")
+                        .debug_selector(|| "viewer-open-with".into())
+                        .on_click(move |_, window, cx| {
+                            run_for(crate::commands::Command::OpenWith, window, cx)
+                        })
+                        .into_any_element(),
+                ];
+                if !crate::platform::offers(&crate::commands::Command::OpenWith) {
+                    actions.pop();
+                }
+                actions
+            },
             cx,
         )
         .into_any_element()

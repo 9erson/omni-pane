@@ -52,7 +52,7 @@ pub(crate) struct ConvertSource {
     /// override a route's defaults.
     pub(crate) prefill: OptionValues,
     /// A browser tab's live view, rendered as it stands (#595).
-    pub(crate) page: Option<objc2::rc::Retained<objc2_web_kit::WKWebView>>,
+    pub(crate) page: Option<crate::web_pdf::LivePage>,
 }
 
 /// Live `InputState` handles backing text/numeric option fields for the
@@ -1003,19 +1003,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(
-                if key == "subtitle_file" {
-                    "Choose Subtitles"
-                } else {
-                    "Choose Image"
-                }
-                .into(),
-            ),
-        });
+        let chosen = crate::file_dialog::paths(
+            cx,
+            gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(
+                    if key == "subtitle_file" {
+                        "Choose Subtitles"
+                    } else {
+                        "Choose Image"
+                    }
+                    .into(),
+                ),
+            },
+        );
         cx.spawn_in(window, async move |weak, cx| {
             if let Ok(Ok(Some(mut paths))) = chosen.await
                 && let Some(logo) = paths.pop()
@@ -1591,12 +1594,15 @@ impl Workspace {
     }
 
     fn convert_choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose".into()),
-        });
+        let chosen = crate::file_dialog::paths(
+            cx,
+            gpui::PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Choose".into()),
+            },
+        );
         cx.spawn_in(window, async move |weak, cx| {
             if let Ok(Ok(Some(mut paths))) = chosen.await
                 && let Some(folder) = paths.pop()
