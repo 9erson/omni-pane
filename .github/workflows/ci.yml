@@ -88,8 +88,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            librsvg2-bin
+            pkg-config libasound2-dev libfontconfig-dev libxcb1-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev librsvg2-bin
       - name: Build omni-core
         run: cargo build --locked -p omni-core --target ${{ matrix.target }}
       - name: Build the app
