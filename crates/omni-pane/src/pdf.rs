@@ -7115,8 +7115,9 @@ impl PdfView {
         let records_history = rail == Rail::Toc || rail == Rail::Marks;
         let thumbnails = rail == Rail::Thumbnails;
         // #438: Explorer selection semantics over the thumbnails — the
-        // current page keeps its accent fill, selected pages carry an
-        // accent tint, and an active drag paints the drop boundary line.
+        // current and selected pages take the shared selected treatment, the
+        // current one also a primary bar down its edge, and an active drag
+        // paints the drop boundary line.
         let selected = thumbnails && self.rail_selection.contains(index);
         let drop_above = thumbnails
             && self
@@ -7156,9 +7157,20 @@ impl PdfView {
             .justify_center()
             .cursor_pointer()
             .overflow_hidden()
-            .map(|el| crate::viewer_shell::rail_item(el, page == self.current_page, cx))
-            .when(selected && page != self.current_page, |el| {
-                el.bg(cx.theme().accent.opacity(0.22))
+            .map(|el| {
+                let chosen = selected || page == self.current_page;
+                crate::viewer_shell::rail_item(el, chosen, cx)
+            })
+            .when(page == self.current_page, |el| {
+                el.relative().child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.))
+                        .bg(cx.theme().primary),
+                )
             })
             .when(drop_above || drop_below, |el| {
                 el.relative().child(
@@ -7169,7 +7181,7 @@ impl PdfView {
                         .w_full()
                         .h(px(2.))
                         .when(drop_below, |el| el.top(px(138.)))
-                        .bg(cx.theme().accent),
+                        .bg(cx.theme().primary),
                 )
             })
             .when(thumbnails, |el| {

@@ -1351,12 +1351,12 @@ impl Files {
         // never show one.
         let star = if !row.section.is_header() {
             let (tip, icon) = if row.favorite {
-                // #358: filled stars on selected rows switch to the theme's
-                // primary; unselected rows keep the accent.
+                // Filled stars take the theme's primary: its accent token is
+                // the pale selection fill, unseen on the chrome tier.
                 let star_fg = style
                     .star_fg
                     .map(token_hsla)
-                    .unwrap_or_else(|| cx.theme().accent);
+                    .unwrap_or_else(|| cx.theme().primary);
                 (
                     "Remove from Favorites",
                     Icon::new(IconName::StarFill).text_color(star_fg),
@@ -2929,8 +2929,6 @@ impl Files {
             }
         });
         let hover = crate::ui::hover_fill(cx);
-        let accent = cx.theme().accent;
-        let accent_fg = cx.theme().accent_foreground;
         div()
             .relative()
             .flex_shrink_0()
@@ -2959,9 +2957,11 @@ impl Files {
                     .text_size(px(16.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     // Active highlight while the creation menu is open.
                     .when(self.creation_menu_open(), |s| {
-                        s.bg(accent).text_color(accent_fg)
+                        crate::ui::selected_surface(s, cx)
                     })
                     .child("＋")
                     .on_click(open_creation)
@@ -3352,8 +3352,6 @@ impl Files {
         // the tooltip resolves live from the window's keymap so Settings
         // overrides flow in automatically.
         let hidden = self.hidden;
-        let accent = cx.theme().accent;
-        let accent_fg = cx.theme().accent_foreground;
         bar.child(
             div()
                 .id("file-control-4")
@@ -3365,7 +3363,9 @@ impl Files {
                 .justify_center()
                 .rounded_sm()
                 .cursor_pointer()
-                .when(hidden, |el| el.bg(accent).text_color(accent_fg))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .when(hidden, |el| crate::ui::selected_surface(el, cx))
                 .when(!hidden, |el| {
                     el.hover(move |s| s.bg(hover))
                         .text_color(cx.theme().muted_foreground)

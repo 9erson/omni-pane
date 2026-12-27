@@ -1229,8 +1229,10 @@ mod palette_tests {
                     "{} selection on {surface}: {selection}",
                     p.name
                 );
-                let caret = contrast(p.accent, color);
-                assert!(caret >= 3., "{} caret on {surface}: {caret}", p.name);
+                // The caret, and the stars, rail marks and waveform drawn
+                // in the same colour on the chrome tier.
+                let primary = contrast(p.accent, color);
+                assert!(primary >= 3., "{} primary on {surface}: {primary}", p.name);
             }
             let text = contrast(p.fg, p.text_selection);
             assert!(text >= 4.5, "{} selected text: {text}", p.name);

@@ -3790,7 +3790,7 @@ impl SheetView {
                     .justify_center()
                     .text_size(px((11. * self.zoom_scale()) as f32))
                     .when(sorted, |el| {
-                        el.text_color(cx.theme().accent)
+                        el.text_color(cx.theme().primary)
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                     })
                     .when(!sorted, |el| el.text_color(cx.theme().muted_foreground))
