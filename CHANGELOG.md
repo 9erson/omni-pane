@@ -4,6 +4,12 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 
 ## Unreleased
 
+### Added
+
+- After a crash, the next launch shows a redacted report you can dismiss, copy or open as a GitHub issue draft; nothing is sent unless you press a button (#PR)
+
+## 2026-12-27T05:26:52Z
+
 ### Changed
 
 - The window reads as two levels, content and one quiet chrome around it, with thin dividers, a bar on the focused pane's active tab and matching hover and selected states. Catppuccin Mocha and Tokyo Night borders are easier to see. (#825)
