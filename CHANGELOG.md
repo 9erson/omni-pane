@@ -7,7 +7,12 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 ### Changed
 
 - The window reads as two levels, content and one quiet chrome around it, with thin dividers, a bar on the focused pane's active tab and matching hover and selected states. Catppuccin Mocha and Tokyo Night borders are easier to see. (#PR)
+- Inactive tabs recede so the active one stands out, and the tab strip's controls are icons. (#PR)
 - The sidebar is easier to scan: heading-like section headers, medium workspace roots, a semibold selected row and a mark on the row for the item open in the active pane. (#PR)
+
+### Fixed
+
+- A pinned tab now shows its pin, which was never drawn. (#PR)
 
 ## 2026-12-27T03:56:47Z
 
