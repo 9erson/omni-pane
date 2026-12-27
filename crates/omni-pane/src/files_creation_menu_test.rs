@@ -44,7 +44,7 @@ fn sidebar_window(
     ));
     std::fs::create_dir_all(dir.join("root")).unwrap();
     std::fs::create_dir_all(dir.join("root/sub")).unwrap();
-    let root = dir.join("root").canonicalize().unwrap();
+    let root = omni_core::file_ops::canonical(&dir.join("root")).unwrap();
     let sub = root.join("sub");
 
     // Redirect both persisted stores to a throwaway file so tests never

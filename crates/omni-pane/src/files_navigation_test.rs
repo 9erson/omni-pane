@@ -32,7 +32,10 @@ fn temp_tree(tag: &str) -> (PathBuf, PathBuf) {
     std::fs::write(root.join("a.txt"), b"a").unwrap();
     std::fs::write(root.join("b.txt"), b"b").unwrap();
     std::fs::write(root.join("sub").join("deep.txt"), b"d").unwrap();
-    (root.canonicalize().unwrap(), root.join("sub"))
+    (
+        omni_core::file_ops::canonical(&root).unwrap(),
+        root.join("sub"),
+    )
 }
 
 struct Host {
@@ -323,7 +326,7 @@ fn disabled_navigation_commands_are_completely_inert(cx: &mut TestAppContext) {
     let landed = cx.update(|cx| files.read(cx).directory());
     assert_eq!(
         landed.unwrap().canonicalize().unwrap(),
-        root.canonicalize().unwrap(),
+        omni_core::file_ops::canonical(&root).unwrap(),
         "enabled Back lands on the history's previous entry"
     );
     let (back, forward, _, _) = cx.update(|cx| files.read(cx).nav_state_for_test());

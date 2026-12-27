@@ -258,6 +258,7 @@ fn a_deleted_file_is_saved_back_to_its_path(cx: &mut TestAppContext) {
     assert!(!h.dirty("a.txt", cx));
 }
 
+#[cfg(unix)]
 #[gpui::test]
 fn a_read_only_file_is_overwritten_only_when_the_user_says_so(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -317,6 +318,7 @@ fn text_typed_at_the_start_goes_after_the_byte_order_mark(cx: &mut TestAppContex
 
 /// A scratch saved from its close prompt is written like any other editor:
 /// a read-only file is replaced only when the user says so, and keeps its mode.
+#[cfg(unix)]
 #[gpui::test]
 fn a_scratch_saved_on_close_asks_before_replacing_a_read_only_file(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt as _;

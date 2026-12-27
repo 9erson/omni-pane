@@ -25,7 +25,7 @@ fn temp_tree(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("note.txt"), b"hi").unwrap();
-    root.canonicalize().unwrap()
+    omni_core::file_ops::canonical(&root).unwrap()
 }
 
 #[derive(Default)]

@@ -730,6 +730,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "undoing a copy takes a trash, which is not offered")]
     fn compound_batch_undo_restores_everything() -> Result<()> {
         let dir = temp_tree("undo");
         let dest = dir.join("dest");
@@ -767,6 +768,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "undoing a copy takes a trash, which is not offered")]
     fn batch_partial_failure_keeps_completed_steps_undoable() -> Result<()> {
         let dir = temp_tree("partial");
         let dest = dir.join("dest");

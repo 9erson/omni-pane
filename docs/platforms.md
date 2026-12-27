@@ -42,7 +42,7 @@ The app has **never been started on Windows, and never compiled with MSVC**: no 
 
 - The app builds for `x86_64-pc-windows-gnu` with MinGW in a Linux container. Windows-only code paths are the same for `x86_64-pc-windows-msvc`; toolchain errors may differ.
 - The `omni-core` tests for saving, replacing, archives, jobs, ODT, RTF, settings, presets and the Explorer's state, built for `x86_64-pc-windows-gnu`, pass under Wine 8. Wine is not Windows: access lists, sharing violations and the Recycle Bin behave differently there.
-
+- The app's own tests build for it too. Those for git badges (with the real `git.exe`), copying and moving files, the Explorer's listing and folder icons pass under Wine 8, given a stand-in for the one function they need from `icuuc.dll` and for `bcryptprimitives.dll`. Undoing a copy is not offered on Windows, as it takes a trash. Tests that click with the macOS Command key fail there as on Linux, and the rest of the suite has not been run.
 - `scripts/package-windows.sh dist debug`, for `x86_64-pc-windows-gnu`, compiled and linked the whole app and made the zip, with the icon in the executable. A release package needs the Windows SDK's `fxc.exe` for GPUI's shaders, so it can only be built on Windows, and was not.
 - The launch check has not passed. A build made off Windows cannot draw, and Wine 8 does not load it, for want of `icuuc.dll`, which is part of Windows 10 since version 1703.
 

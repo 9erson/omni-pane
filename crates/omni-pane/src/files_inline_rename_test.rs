@@ -29,7 +29,7 @@ fn temp_tree(tag: &str, extra_files: usize) -> PathBuf {
     for i in 0..extra_files {
         std::fs::write(root.join(format!("filler-{i:03}.txt")), b"x").unwrap();
     }
-    root.canonicalize().unwrap()
+    omni_core::file_ops::canonical(&root).unwrap()
 }
 
 #[derive(Default)]
@@ -574,6 +574,7 @@ fn a_refused_rename_keeps_the_name_until_it_is_corrected(cx: &mut TestAppContext
 }
 
 /// The file system's own refusal arrives after the field has closed.
+#[cfg(unix)]
 #[gpui::test]
 fn a_rename_the_disk_refuses_opens_the_field_again(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt as _;

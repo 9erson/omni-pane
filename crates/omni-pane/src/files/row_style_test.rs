@@ -51,7 +51,7 @@ fn setup(tag: &str, favorites: &[PathBuf], cx: &mut TestAppContext) -> Fixture {
     std::fs::write(base.join("root/a.txt"), b"a").unwrap();
     std::fs::write(base.join("root/b.txt"), b"b").unwrap();
     std::fs::write(base.join("root/c.txt"), b"c").unwrap();
-    let root = base.join("root").canonicalize().unwrap();
+    let root = omni_core::file_ops::canonical(&base.join("root")).unwrap();
     let sub = root.join("sub");
     let (a, b, c) = (root.join("a.txt"), root.join("b.txt"), root.join("c.txt"));
     let store = base.join("favorites.json");

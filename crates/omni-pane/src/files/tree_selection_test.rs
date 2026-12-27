@@ -60,7 +60,7 @@ fn temp_tree(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
     std::fs::write(root.join("a.txt"), b"a").unwrap();
     std::fs::write(root.join("b.txt"), b"b").unwrap();
     std::fs::write(root.join("c.txt"), b"c").unwrap();
-    let root = root.canonicalize().unwrap();
+    let root = omni_core::file_ops::canonical(&root).unwrap();
     let sub = root.join("sub");
     (
         root.clone(),
