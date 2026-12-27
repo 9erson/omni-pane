@@ -1351,7 +1351,9 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: &mpsc::Receiver<WorkerReq>) {
                     let _ = reply.send(None);
                     continue;
                 }
-                let result = docs.get(&doc_id).map(markup::extract_annotations_in_worker);
+                let result = docs
+                    .get(&doc_id)
+                    .map(|doc| markup::extract_annotations_in_worker(&pdfium, doc));
                 if active_gen.load(Ordering::Relaxed) == expected_gen {
                     let _ = reply.send(result);
                 }
@@ -10870,6 +10872,67 @@ mod tests {
         smol::block_on(rx)
             .unwrap()
             .expect("annotation extraction should complete")
+    }
+
+    /// An appearance that draws nothing still counts as one to PDFium.
+    #[::core::prelude::v1::test]
+    fn markup_with_an_empty_appearance_lists_its_own_color() {
+        use lopdf::{Dictionary, Object, Stream, dictionary};
+        use omni_core::pdf_markup::MarkupColor;
+        let Ok(worker) = ensure_engine() else { return };
+        let mut doc =
+            lopdf::Document::load_mem(&build_searchable_test_pdf(&["alpha beta gamma"])).unwrap();
+        let area = || -> Vec<Object> { [60, 600, 300, 640].map(Object::from).to_vec() };
+        let form = dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => area() };
+        let empty = doc.add_object(Stream::new(form, Vec::new()));
+        let mut list: Vec<Object> = Vec::new();
+        for (kind, appearance) in [("Highlight", true), ("Text", true), ("Underline", false)] {
+            let mut annotation = dictionary! {
+                "Type" => "Annot", "Subtype" => kind, "Rect" => area(),
+                "QuadPoints" => [60, 640, 300, 640, 60, 600, 300, 600].map(Object::from).to_vec(),
+                "C" => vec![0.into(), Object::Real(0.2), 1.into()],
+            };
+            if appearance {
+                annotation.set("AP", dictionary! { "N" => empty });
+            }
+            list.push(doc.add_object(annotation).into());
+        }
+        let page = doc.get_pages()[&1];
+        let page: &mut Dictionary = doc.get_dictionary_mut(page).unwrap();
+        page.set("Annots", list);
+        let mut plain = Vec::new();
+        doc.save_to(&mut plain).unwrap();
+        let protect = |open: &str| {
+            let owner = "owner".to_owned();
+            omni_core::pdf_permissions::PermissionPlan::new(open.into(), owner, [true; 5])
+                .unwrap()
+                .apply(&plain, None)
+                .unwrap()
+        };
+        let (restricted, locked) = (protect(""), protect("open"));
+        let dir = tempfile::tempdir().unwrap();
+        for (id, bytes) in [(4440, plain.clone()), (4441, restricted), (4442, locked)] {
+            let source = dir.path().join(format!("{id}.pdf"));
+            fs::write(&source, bytes).unwrap();
+            let rx = worker.request(|reply| WorkerReq::Open {
+                doc_id: id,
+                password: (id == 4442).then(|| "open".to_owned()),
+                path: source,
+                reply,
+            });
+            smol::block_on(rx).unwrap().result.expect("it opens");
+            let found = extract_markup(&worker, id);
+            let color = MarkupColor {
+                r: 0,
+                g: 51,
+                b: 255,
+            };
+            assert_eq!(
+                found.iter().map(|info| info.color).collect::<Vec<_>>(),
+                [color; 3],
+                "document {id}"
+            );
+        }
     }
 
     /// Showing a page gives its markup generated appearances, which a save

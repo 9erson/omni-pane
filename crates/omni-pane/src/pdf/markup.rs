@@ -82,41 +82,32 @@ pub(super) fn visible_box(page: &PdfPage<'_>) -> Result<(f64, f64, f64, f64), St
     Ok(box_points(&rect.bounds))
 }
 
-/// The colour an annotation shows, from its own `/C`.
-///
-/// pdfium-render's `stroke_color` must not be asked once an annotation has an
-/// appearance stream: it then passes the annotation to PDFium as if it were a
-/// page object, which reads foreign memory and crashes on Linux. What the
-/// stream draws is no answer either, as PDFium draws every note yellow. The
-/// serialized document has the colour; `stored` is parsed when first needed.
-fn annotation_color(
-    doc: &PdfDocument<'_>,
-    stored: &mut Option<Option<Colors>>,
-    annotation: &PdfPageAnnotation<'_>,
-    (page, index): (usize, usize),
-) -> Option<MarkupColor> {
-    if annotation.objects().is_empty() {
-        let color = annotation.stroke_color().ok()?;
-        return Some(MarkupColor {
-            r: color.red(),
-            g: color.green(),
-            b: color.blue(),
-        });
+/// The colours in the serialized document. One that needs a password stays
+/// locked in there, so its pages are read from a copy in memory.
+fn stored_colors(pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Option<Colors> {
+    if export::unprotected(doc) {
+        return Colors::read(&doc.save_to_bytes().ok()?);
     }
-    stored
-        .get_or_insert_with(|| Colors::read(&doc.save_to_bytes().ok()?))
-        .as_ref()?
-        .get(page, index)
+    let last = doc.pages().len().checked_sub(1)?;
+    let mut copy = pdfium.create_new_pdf().ok()?;
+    copy.pages_mut()
+        .copy_page_range_from_document(doc, 0..=last, 0)
+        .ok()?;
+    Colors::read(&copy.save_to_bytes().ok()?)
 }
 
 /// Extract every markup annotation in the document for the Highlights &
 /// Notes sidebar (#442). Long documents are honestly truncated: the walk
 /// stops at the first 512 pages or 1024 annotations it sees.
-pub(super) fn extract_annotations_in_worker(doc: &PdfDocument<'_>) -> Vec<AnnotationInfo> {
+pub(super) fn extract_annotations_in_worker(
+    pdfium: &Pdfium,
+    doc: &PdfDocument<'_>,
+) -> Vec<AnnotationInfo> {
     const PAGE_CAP: usize = 512;
     const PER_PAGE_CAP: usize = 256;
     const TOTAL_CAP: usize = 1024;
     let mut out = Vec::new();
+    // Parsed when the first markup turns up.
     let mut stored = None;
     let count = usize::from(doc.pages().len()).min(PAGE_CAP);
     for i in 0..count {
@@ -131,7 +122,14 @@ pub(super) fn extract_annotations_in_worker(doc: &PdfDocument<'_>) -> Vec<Annota
                 PdfPageAnnotationType::Text => MarkupKind::Note,
                 _ => continue,
             };
-            let color = annotation_color(doc, &mut stored, &annotation, (i, index))
+            // Not from pdfium-render: once an annotation has an appearance
+            // stream, even an empty one, its `stroke_color` passes PDFium the
+            // annotation as if it were a page object, which reads foreign
+            // memory and crashes on Linux. It cannot tell which ones have one.
+            let color = stored
+                .get_or_insert_with(|| stored_colors(pdfium, doc))
+                .as_ref()
+                .and_then(|colors| colors.get(i, index))
                 .unwrap_or(DEFAULT_COLOR);
             out.push(AnnotationInfo {
                 page: i as u32,
