@@ -4,6 +4,8 @@
 // Code only macOS's own features reach stays compiled everywhere; the macOS
 // build still reports what nothing uses.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// A release is started from a folder or the taskbar, without a console.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #[cfg(test)]
 mod accessibility_app_test;
 #[cfg(test)]
@@ -305,6 +307,8 @@ mod slides;
 #[cfg(test)]
 mod slides_test;
 mod slideshow;
+#[cfg(not(test))]
+mod smoke;
 #[cfg(test)]
 mod source_wrap_test;
 mod speech;
@@ -395,7 +399,7 @@ fn home() -> PathBuf {
 /// folder.
 #[cfg(not(test))]
 fn support() -> PathBuf {
-    omni_core::app_paths::support_dir()
+    smoke::folder().unwrap_or_else(omni_core::app_paths::support_dir)
 }
 /// Test builds never resolve to the real data folder: each test thread gets a
 /// temp folder of its own, removed when the thread ends.
@@ -690,6 +694,8 @@ fn main() {
     if score_engine::run_worker() {
         return;
     }
+    #[cfg(not(test))]
+    smoke::begin();
     omni_core::epub_write::set_docx_reader(docx::read_text_model);
     let application =
         Application::with_platform(gpui_platform::current_platform(false)).with_assets(AppAssets);
@@ -841,6 +847,8 @@ fn main() {
             } else {
                 cx.update(|cx| open_paths(paths, cx)).await;
             }
+            #[cfg(not(test))]
+            smoke::finish(cx).await;
             // Behind the restored windows, so nothing waits for it.
             cx.spawn(async |cx| crash_report::offer(cx).await).detach();
             cx.update(|cx| update::schedule(&mut cx.to_async()).detach());

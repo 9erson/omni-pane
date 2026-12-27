@@ -337,6 +337,26 @@ fn bind_pdfium_from_candidates(
     Err(ENGINE_NOT_FOUND_REASON.to_owned())
 }
 
+/// Load the PDF library that came with this executable and let it make a
+/// document, for the launch check. A library found anywhere else does not
+/// count, as it says nothing about the package.
+pub(crate) fn load_bundled_library() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let folder = exe.parent().ok_or("the executable has no folder")?;
+    let name = Pdfium::pdfium_platform_library_name();
+    let bundled = [folder.join("../Frameworks"), folder.to_path_buf()]
+        .map(|folder| folder.join(&name))
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| format!("{} is not in the package", name.to_string_lossy()))?;
+    let library = Pdfium::bind_to_library(&bundled)
+        .map_err(|error| format!("{} does not load: {error}", bundled.display()))?;
+    Pdfium::new(library)
+        .create_new_pdf()
+        .map_err(|error| format!("{} does not work: {error}", bundled.display()))?;
+    Ok(bundled)
+}
+
 /// Open the PDF at `path`. PDFium keeps an opened file to itself, and Windows
 /// would then refuse to save over it, so there it gets a copy in memory.
 fn open_document<'a>(pdfium: &'a Pdfium, path: &Path) -> Result<PdfDocument<'a>, PdfiumError> {

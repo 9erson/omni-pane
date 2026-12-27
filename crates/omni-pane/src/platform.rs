@@ -89,6 +89,7 @@ pub(crate) fn offers_on(platform: Platform, command: &Command) -> bool {
         | Command::HideOthers
         | Command::ShowAllApps
         | Command::About
+        | Command::QuickLook
         // Application discovery.
         | Command::OpenWith
         | Command::OpenWithApp(_)

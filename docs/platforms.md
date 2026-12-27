@@ -17,13 +17,15 @@ CI (`.github/workflows/ci.yml`) checks formatting, builds the locked workspace a
 
 ## CI for Linux and Windows
 
-`.github/workflows/ci.yml` has one job per target, named after its triple, that builds `omni-core` and the app. **Neither job has run yet:** GitHub Actions had no budget left when they were added. Until both have passed, what is known comes from the local attempts below.
+`.github/workflows/ci.yml` has one job per target, named after its triple, that builds `omni-core` and the app. The Linux job also packages it and starts the package under a virtual display with a software Vulkan driver (`scripts/smoke-linux.sh`). **Neither job has run yet:** GitHub Actions had no budget left when they were added. Until both have passed, what is known comes from the local attempts below, and the release workflow does not build either target.
 
 ## Unverified: Linux
 
 The app builds and runs, but only where it was tried by hand on 2026-12-27: Rust 1.100.1 in a `linux/amd64` container on an Apple silicon Mac, displayed by Ubuntu 24.04 with Xvfb, openbox and Mesa 25.2's software Vulkan driver. **No CI run and no real Linux machine has confirmed it**, so nothing is published.
 
 Seen working there: a window with the system's title bar; creating, editing and saving a text file; the Explorer with folders, context menu, Move to Trash and undo; a terminal running bash, with Ctrl+C reaching the shell; the palette with Ctrl+K and, in a terminal, Ctrl+Shift+K; images, PDF, CSV and Markdown; the questions before quitting and closing with unsaved text; and unsaved text coming back after the process was killed.
+
+The package was built by `scripts/package-linux.sh` on Debian 12 and passed `scripts/smoke-linux.sh` on Ubuntu 24.04, both in containers.
 
 What Linux lacks is listed under [Linux and Windows](product.md#linux-and-windows).
 

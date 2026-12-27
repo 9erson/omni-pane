@@ -70,6 +70,14 @@ pub(crate) struct ExplorerShortcut {
 }
 
 impl ExplorerShortcut {
+    /// Whether this platform has what the key does.
+    fn offered(&self) -> bool {
+        match self.files_command {
+            Some(crate::files::TableCommand::Unified(command)) => crate::platform::offers(&command),
+            _ => crate::platform::TRASH || self.action != "Delete",
+        }
+    }
+
     /// Registry-style keystroke spec ("shift-cmd-n") for glyph formatting
     /// and raw-key filtering.
     pub(crate) fn spec(&self) -> String {
@@ -300,6 +308,7 @@ pub(crate) fn lookup_explorer_shortcut(
 ) -> Option<&'static ExplorerShortcut> {
     EXPLORER_SHORTCUTS.iter().find(|s| {
         s.files_command.is_some()
+            && s.offered()
             && s.cmd == cmd
             && s.shift == shift
             && s.alt == alt
@@ -566,7 +575,7 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
         .iter_mut()
         .find(|section| section.category == ShortcutCategory::ExplorerFiles)
         .expect("explorer section exists");
-    for entry in EXPLORER_SHORTCUTS {
+    for entry in EXPLORER_SHORTCUTS.iter().filter(|entry| entry.offered()) {
         let spec = entry.spec();
         // The declarative table stays the source of the action rows (#300);
         // only the rendered hint resolves live: a row dispatched by a
