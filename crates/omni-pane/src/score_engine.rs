@@ -19,7 +19,11 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Shown when the library is absent or does not load.
-pub(crate) const ENGINE_MISSING: &str = "The score engraving engine is not available";
+pub(crate) const ENGINE_MISSING: &str = if cfg!(target_os = "macos") {
+    "The score engraving engine is not available"
+} else {
+    "Score engraving is not available on this platform yet. The file itself may be fine."
+};
 const ENGINE_FAILED: &str = "The engraving engine failed on this score";
 const ENGINE_TIMEOUT: &str = "Engraving this score took too long";
 /// The SMuFL music font every score is engraved with.
@@ -476,6 +480,7 @@ pub(crate) fn run_worker() -> bool {
 }
 
 fn serve() {
+    #[cfg(unix)]
     exit_quietly_on_crash();
     let mut output = std::io::stdout();
     if writeln!(output, "{READY}")
@@ -494,9 +499,15 @@ fn serve() {
             return;
         };
         // SAFETY: `alarm` only arms a timer.
-        unsafe { libc::alarm(REQUEST_SECONDS) };
+        #[cfg(unix)]
+        unsafe {
+            libc::alarm(REQUEST_SECONDS)
+        };
         let reply = answer(request, &mut toolkit).unwrap_or_else(Reply::Failed);
-        unsafe { libc::alarm(0) };
+        #[cfg(unix)]
+        unsafe {
+            libc::alarm(0)
+        };
         let Ok(mut message) = serde_json::to_vec(&reply) else {
             return;
         };
@@ -513,6 +524,7 @@ fn serve() {
 
 /// Turn the signals of a crash or timeout into exit codes, which macOS does
 /// not report to the user as a crash of the app.
+#[cfg(unix)]
 fn exit_quietly_on_crash() {
     extern "C" fn quit(signal: c_int) {
         let code = if signal == libc::SIGALRM {

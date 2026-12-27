@@ -70,7 +70,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let directory = sources[0].parent().unwrap_or(Path::new(".")).to_path_buf();
-        let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
+        let answer = crate::file_dialog::new_path(cx, &directory, Some(&suggested));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(wanted))) = answer.await else {
                 return;

@@ -2883,8 +2883,10 @@ impl PdfView {
 
         // The free-text box editor (#443): ⌘↩ or leaving it commits, Enter
         // breaks the line, Esc cancels.
-        let shape_text_input =
-            cx.new(|cx| TextareaState::new(window, cx).placeholder("Type, then ⌘↩"));
+        let shape_text_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(format!("Type, then {}", crate::platform::glyphs("⌘↩")))
+        });
         cx.subscribe_in(
             &shape_text_input,
             window,
@@ -4105,12 +4107,15 @@ impl PdfView {
         }
         let at = self.insert_position();
         let generation = self.shell.watch.generation();
-        let response = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Insert Pages from PDF".into()),
-        });
+        let response = crate::file_dialog::paths(
+            cx,
+            gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Insert Pages from PDF".into()),
+            },
+        );
         cx.spawn_in(window, async move |weak, cx| {
             if let Ok(Ok(Some(paths))) = response.await
                 && let Some(path) = paths.into_iter().next()
@@ -5488,12 +5493,15 @@ impl PdfView {
             return;
         }
         let generation = self.shell.watch.generation();
-        let response = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Append PDF".into()),
-        });
+        let response = crate::file_dialog::paths(
+            cx,
+            gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Append PDF".into()),
+            },
+        );
         cx.spawn_in(w, async move |weak, cx| {
             if let Ok(Ok(Some(paths))) = response.await
                 && let Some(path) = paths.into_iter().next()
@@ -5522,12 +5530,15 @@ impl PdfView {
             return;
         }
         let generation = self.shell.watch.generation();
-        let response = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Export Here".into()),
-        });
+        let response = crate::file_dialog::paths(
+            cx,
+            gpui::PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Export Here".into()),
+            },
+        );
         cx.spawn_in(w, async move |weak, cx| {
             if let Ok(Ok(Some(folders))) = response.await
                 && let Some(folder) = folders.into_iter().next()
@@ -7301,7 +7312,7 @@ impl PdfView {
         self.selected_shape = None;
         self.selected_signature = None;
         let len = self.session.page_count();
-        if event.modifiers.platform {
+        if crate::platform::secondary(&event.modifiers) {
             self.rail_selection.toggle(index, len);
             self.rail_drag = None;
             self.rail_did_drag = false;
@@ -7811,7 +7822,13 @@ impl PdfView {
         } else if count == 0 {
             let empty = match rail {
                 Rail::Toc => "No table of contents",
-                Rail::Marks => "No bookmarks yet. Press ⌘B on a page to add one.",
+                Rail::Marks => {
+                    if cfg!(target_os = "macos") {
+                        "No bookmarks yet. Press ⌘B on a page to add one."
+                    } else {
+                        "No bookmarks yet. Press Ctrl+B on a page to add one."
+                    }
+                }
                 _ => "Nothing to show",
             };
             crate::ui::empty_state(cx, empty)

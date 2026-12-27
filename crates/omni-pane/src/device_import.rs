@@ -61,7 +61,12 @@ pub(crate) fn request<E: 'static>(
         let next = DEVICE.with_borrow_mut(|queue| (!queue.is_empty()).then(|| queue.remove(0)));
         let _ = reply.send(next.unwrap_or(DeviceOutcome::Cancelled));
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(target_os = "macos"), not(test)))]
+    {
+        let _ = (source, accepts_pdf, window, cx);
+        let _ = reply.send(DeviceOutcome::Failed("Importing needs macOS".to_owned()));
+    }
+    #[cfg(all(target_os = "macos", not(test)))]
     {
         use objc2::Message as _;
         let Some(host) = crate::ui::native_window_view(window).map(|view| view.retain()) else {

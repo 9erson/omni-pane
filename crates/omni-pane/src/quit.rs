@@ -5,7 +5,9 @@ use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, App, AsyncApp, Entity, PromptLevel, Window};
+#[cfg(target_os = "macos")]
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+#[cfg(target_os = "macos")]
 use objc2::sel;
 use omni_core::exit_risk::ExitRisk;
 
@@ -52,13 +54,18 @@ pub(crate) fn shows_sheet(w: &Window) -> bool {
         let _ = w;
         tests::SHEET.get()
     }
-    #[cfg(not(test))]
-    crate::ui::native_window_view(w)
+    #[cfg(all(target_os = "macos", not(test)))]
+    return crate::ui::native_window_view(w)
         .and_then(|view| view.window())
-        .is_some_and(|window| window.attachedSheet().is_some())
+        .is_some_and(|window| window.attachedSheet().is_some());
+    // GPUI draws its own prompts here, and a second one replaces the first.
+    #[cfg(all(not(target_os = "macos"), not(test)))]
+    w.has_active_prompt()
 }
 
+#[cfg(target_os = "macos")]
 const TERMINATE_CANCEL: usize = 0;
+#[cfg(target_os = "macos")]
 const TERMINATE_NOW: usize = 1;
 
 /// What a quit asks.
@@ -250,7 +257,7 @@ pub(crate) fn approved() -> bool {
     APPROVED.get()
 }
 
-fn workspace(w: &mut Window, cx: &mut App) -> Option<Entity<Workspace>> {
+pub(crate) fn workspace(w: &mut Window, cx: &mut App) -> Option<Entity<Workspace>> {
     let root = w.root::<gpui_component::Root>().flatten()?;
     root.read(cx).view().clone().downcast::<Workspace>().ok()
 }
@@ -262,6 +269,7 @@ fn window_risk(w: &mut Window, cx: &mut App) -> Option<ExitRisk> {
 /// Dock → Quit and logout ask AppKit to terminate without going through a
 /// command, and GPUI's app delegate has no say in that. Give it one. Call
 /// before the application runs.
+#[cfg(target_os = "macos")]
 pub(crate) fn install_delegate_hook() {
     let Some(class) = AnyClass::get(c"GPUIApplicationDelegate") else {
         return;
@@ -292,6 +300,7 @@ pub(crate) fn track_window(window: AnyWindowHandle) {
     WINDOWS.with_borrow_mut(|all| all.push(window));
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C-unwind" fn should_terminate(
     _: *mut AnyObject,
     _: Sel,

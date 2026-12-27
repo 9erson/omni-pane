@@ -255,7 +255,11 @@ impl VideoView {
         if self.host.is_attached() {
             return;
         }
-        let Some(content) = crate::ui::native_window_view(window) else {
+        #[cfg(target_os = "macos")]
+        let content = crate::ui::native_window_view(window);
+        #[cfg(not(target_os = "macos"))]
+        let (_, content) = (window, Some(()));
+        let Some(content) = content else {
             self.playback_failed = Some("The native video surface is unavailable.".into());
             return;
         };
@@ -1150,8 +1154,6 @@ mod native {
 
     use std::path::Path;
 
-    use objc2_app_kit::NSView;
-
     pub(super) struct NativeVideoHost;
 
     impl NativeVideoHost {
@@ -1161,9 +1163,10 @@ mod native {
         pub(super) fn is_attached(&self) -> bool {
             false
         }
-        pub(super) fn attach(&mut self, _path: &Path, _content: &NSView) -> Result<(), String> {
+        pub(super) fn attach(&mut self, _path: &Path, _content: ()) -> Result<(), String> {
             Err("Native playback is only available on macOS.".into())
         }
+        pub(super) fn detach(&mut self) {}
         pub(super) fn pause(&self) {}
         pub(super) fn set_hidden(&self, _: bool) {}
         pub(super) fn is_playing(&self) -> bool {

@@ -500,7 +500,7 @@ impl CompareView {
             .parent()
             .unwrap_or(Path::new("."))
             .to_path_buf();
-        let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
+        let answer = crate::file_dialog::new_path(cx, &directory, Some(&suggested));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(wanted))) = answer.await else {
                 return;
@@ -1363,12 +1363,15 @@ impl PdfView {
         let Some(run) = self.shell.workspace_run.clone() else {
             return;
         };
-        let response = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Compare".into()),
-        });
+        let response = crate::file_dialog::paths(
+            cx,
+            gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Compare".into()),
+            },
+        );
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(chosen))) = response.await else {
                 return;

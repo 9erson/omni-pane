@@ -481,6 +481,7 @@ impl Workspace {
             false
         });
         this.init_drag(w, cx);
+        #[cfg(target_os = "macos")]
         crate::gestures::register(w, cx);
         this.ensure_visible(w, cx);
         this.focus_current(w, cx);
@@ -1326,6 +1327,15 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Without a web view, a page belongs in the default browser.
+        if !crate::platform::WEB_VIEWS
+            && let Resource::Browser(url) = &resource
+        {
+            if !url.is_empty() {
+                cx.open_url(url);
+            }
+            return;
+        }
         // The model owns preview-replacement semantics and refuses to drop
         // a dirty preview silently; the shell answers the refusal with the
         // ordinary close prompt and applies verdicts only for consenting
@@ -2337,7 +2347,7 @@ impl Workspace {
         }
         let saved = match scratch {
             Some((doc, title)) => {
-                let answer = cx.prompt_for_new_path(&home(), Some(&title));
+                let answer = crate::file_dialog::new_path(cx, &home(), Some(&title));
                 cx.spawn_in(w, async move |weak, cx| {
                     if let Ok(Ok(Some(path))) = answer.await {
                         let written = weak.update_in(cx, |this, w, cx| {
@@ -2818,7 +2828,7 @@ impl Workspace {
             .file_name()
             .and_then(|name| name.to_str())
             .map(str::to_owned);
-        let answer = cx.prompt_for_new_path(&directory, suggested.as_deref());
+        let answer = crate::file_dialog::new_path(cx, &directory, suggested.as_deref());
         cx.spawn_in(w, async move |weak, cx| {
             let Ok(Ok(Some(destination))) = answer.await else {
                 return;

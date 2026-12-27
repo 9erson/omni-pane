@@ -204,14 +204,8 @@ fn launch_via_open_a(app: &Path, files: &[PathBuf]) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn launch_with_app(app: &Path, files: &[PathBuf]) -> bool {
-    if !validate_app_bundle(app) {
-        return false;
-    }
-    std::process::Command::new("open")
-        .args(open_a_args(app, files))
-        .status()
-        .is_ok_and(|s| s.success())
+pub(crate) fn launch_with_app(_: &Path, _: &[PathBuf]) -> bool {
+    false
 }
 
 /// Present the native application picker (`Other…`): an open panel started
@@ -405,8 +399,10 @@ pub(crate) fn pick_and_launch<E: 'static>(
             .await;
         #[cfg(test)]
         let app = fixture::show();
-        #[cfg(not(test))]
+        #[cfg(all(target_os = "macos", not(test)))]
         let app = choose_app(window).await;
+        #[cfg(all(not(target_os = "macos"), not(test)))]
+        let app = None::<PathBuf>;
         let outcome = match app {
             None => {
                 restore_workspace_focus();

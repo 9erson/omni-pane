@@ -5,6 +5,7 @@
 //! [`ScoreSource`] runs the sequencer on the audio thread, block by block, so
 //! a note starts on its own sample whatever the interface is doing.
 
+#[cfg(target_os = "macos")]
 use objc2_audio_toolbox::{
     AudioComponentDescription, AudioComponentFindNext, AudioComponentInstanceDispose,
     AudioComponentInstanceNew, AudioUnit, AudioUnitInitialize, AudioUnitRender,
@@ -13,6 +14,7 @@ use objc2_audio_toolbox::{
     kAudioUnitProperty_StreamFormat, kAudioUnitScope_Global, kAudioUnitScope_Output,
     kAudioUnitSubType_DLSSynth, kAudioUnitType_MusicDevice,
 };
+#[cfg(target_os = "macos")]
 use objc2_core_audio_types::{
     AudioBuffer, AudioStreamBasicDescription, AudioTimeStamp, AudioTimeStampFlags,
     kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked,
@@ -20,6 +22,7 @@ use objc2_core_audio_types::{
 };
 use omni_core::score::{Performance, Sequencer, Sound};
 use std::num::NonZero;
+#[cfg(target_os = "macos")]
 use std::ptr::{NonNull, null_mut};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, TryLockError,
@@ -118,12 +121,34 @@ fn try_lifecycle() -> Option<MutexGuard<'static, ()>> {
 }
 
 /// One instance of the system synthesizer, which has sixteen channels.
+#[cfg(target_os = "macos")]
 struct Synth(AudioUnit);
+
+/// There is no such synthesizer elsewhere.
+#[cfg(not(target_os = "macos"))]
+enum Synth {}
+
+#[cfg(not(target_os = "macos"))]
+impl Synth {
+    fn new(_: u32) -> Result<Self, String> {
+        Err(SYNTH_UNAVAILABLE.into())
+    }
+
+    fn send(&mut self, _: &MutexGuard<'static, ()>, _: u32, _: u8, _: (u8, u8), _: usize) {
+        match *self {}
+    }
+
+    fn render(&mut self, _: u64, _: &mut [[f32; BLOCK]; 2]) -> bool {
+        match *self {}
+    }
+}
 
 // SAFETY: an audio unit is not tied to a thread; `&mut self` keeps its use to
 // one at a time.
+#[cfg(target_os = "macos")]
 unsafe impl Send for Synth {}
 
+#[cfg(target_os = "macos")]
 impl Synth {
     fn new(rate: u32) -> Result<Self, String> {
         let description = AudioComponentDescription {
@@ -244,6 +269,7 @@ impl Synth {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Synth {
     fn drop(&mut self) {
         let _alone = lifecycle();

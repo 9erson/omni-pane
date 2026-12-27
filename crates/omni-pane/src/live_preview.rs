@@ -67,7 +67,7 @@ pub(super) struct Preview {
     html_key: Option<(PathBuf, u64, bool)>,
     /// Headings of the text in `html_load`, and its buffer revision.
     pub html_headings: HeadingIndex,
-    html_revision: u64,
+    pub html_revision: u64,
     pub html: Option<HtmlSurface>,
 }
 
@@ -284,25 +284,6 @@ impl Workspace {
             .get(&tab)
             .is_some_and(|p| p.kind == Kind::Html && p.mode != Mode::Source)
     }
-    /// The preview's native view, when it shows the text the editor holds now.
-    pub(crate) fn current_html_page(
-        &self,
-        tab: Id,
-        cx: &gpui::App,
-    ) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebView>> {
-        use wry::WebViewExtMacOS as _;
-        let preview = self
-            .previews
-            .get(&tab)
-            .filter(|_| self.html_rendered(tab))?;
-        let surface = preview.html.as_ref()?;
-        let revision = self.buffers.get(preview.doc)?.revision();
-        if surface.applied != preview.html_seq || preview.html_revision != revision {
-            return None;
-        }
-        let page = surface.web.read(cx).raw().webview();
-        Some(objc2::rc::Retained::into_super(page))
-    }
     pub(super) fn html_split(&self, tab: Id) -> bool {
         self.previews
             .get(&tab)
@@ -436,7 +417,9 @@ impl Workspace {
                 .is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
             {
                 Kind::Markdown
-            } else if path.is_some_and(|p| omni_core::viewer::is_html_path(p)) {
+            } else if crate::platform::WEB_VIEWS
+                && path.is_some_and(|p| omni_core::viewer::is_html_path(p))
+            {
                 Kind::Html
             } else if path.is_some_and(|path| self.is_score_document(tab, doc, path)) {
                 Kind::Score
@@ -764,7 +747,7 @@ impl Workspace {
                         .child(gpui::text!(error.clone())),
                 );
             } else if let Some(surface) = &p.html {
-                panel = panel.child(div().flex_1().min_h_0().child(surface.web.clone()));
+                panel = panel.child(div().flex_1().min_h_0().child(surface.element()));
             }
         } else if !p.fresh() {
             let message = p.error.clone().unwrap_or_else(|| "Updating…".into());

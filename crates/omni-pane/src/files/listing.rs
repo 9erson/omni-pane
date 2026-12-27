@@ -1,4 +1,5 @@
 use super::{HashSet, Path, PathBuf, name};
+#[cfg(target_os = "macos")]
 use objc2_foundation::NSString;
 use omni_core::directory_columns::{ColumnSort, SortFields, compare_rows};
 use omni_core::favorites::{RowSection, canonicalize};
@@ -132,11 +133,56 @@ fn natural_cmp_ascii_fast(a: &str, b: &str) -> Option<std::cmp::Ordering> {
 /// [`natural_cmp_ascii_fast`] to avoid `NSString` allocations and ObjC FFI
 /// on the overwhelmingly common ASCII alphanumeric case.
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    natural_cmp_ascii_fast(a, b).unwrap_or_else(|| {
-        NSString::from_str(&a.to_lowercase())
-            .localizedStandardCompare(&NSString::from_str(&b.to_lowercase()))
-            .into()
-    })
+    natural_cmp_ascii_fast(a, b)
+        .unwrap_or_else(|| system_natural_cmp(&a.to_lowercase(), &b.to_lowercase()))
+}
+
+#[cfg(target_os = "macos")]
+fn system_natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    NSString::from_str(a)
+        .localizedStandardCompare(&NSString::from_str(b))
+        .into()
+}
+
+/// Numbers by value, everything else by character without regard to case. It
+/// agrees with [`natural_cmp_ascii_fast`] wherever that answers, which sorting
+/// needs.
+#[cfg(not(target_os = "macos"))]
+fn system_natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    /// The digits at the start of `text` and what follows them.
+    fn number(text: &str) -> (&str, &str) {
+        text.split_at(
+            text.find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(text.len()),
+        )
+    }
+    let (folded_a, folded_b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut rest_a, mut rest_b) = (folded_a.as_str(), folded_b.as_str());
+    let mut zeros = Ordering::Equal;
+    loop {
+        let ((digits_a, after_a), (digits_b, after_b)) = (number(rest_a), number(rest_b));
+        if !digits_a.is_empty() && !digits_b.is_empty() {
+            let (x, y) = (
+                digits_a.trim_start_matches('0'),
+                digits_b.trim_start_matches('0'),
+            );
+            let order = x.len().cmp(&y.len()).then_with(|| x.cmp(y));
+            if order != Ordering::Equal {
+                return order;
+            }
+            zeros = zeros.then(digits_a.len().cmp(&digits_b.len()));
+            (rest_a, rest_b) = (after_a, after_b);
+            continue;
+        }
+        let (mut chars_a, mut chars_b) = (rest_a.chars(), rest_b.chars());
+        match (chars_a.next(), chars_b.next()) {
+            (Some(x), Some(y)) if x == y => {
+                (rest_a, rest_b) = (chars_a.as_str(), chars_b.as_str());
+            }
+            (x, y) => return x.cmp(&y).then(zeros),
+        }
+    }
 }
 
 /// #266 unified deterministic entry comparator shared by the cached
@@ -179,13 +225,7 @@ pub(super) fn sort_rows(rows: &mut [Row], sort: ColumnSort) {
                 kind: &b.kind,
                 ..fields(b)
             },
-            |x, y| {
-                natural_cmp_ascii_fast(x, y).unwrap_or_else(|| {
-                    NSString::from_str(x)
-                        .localizedStandardCompare(&NSString::from_str(y))
-                        .into()
-                })
-            },
+            |x, y| natural_cmp_ascii_fast(x, y).unwrap_or_else(|| system_natural_cmp(x, y)),
             || compare_entries(&name(&a.path), a.folder, &name(&b.path), b.folder),
         )
     });
@@ -914,6 +954,30 @@ mod sniff_tests {
             .into_iter()
             .map(|r| (name(&r.path), r.kind))
             .collect()
+    }
+
+    /// The fast comparison and the fallback answer for one list together, so
+    /// a disagreement would make the order depend on the input.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn natural_order_is_total() {
+        let names = [
+            "a1", "a01", "a2", "a10", "a-1", "a_1", "a b", "ab", "ä2", "Z", "é", "10", "9", "", "a",
+        ];
+        for a in names {
+            for b in names {
+                assert_eq!(natural_cmp(a, b), natural_cmp(b, a).reverse(), "{a} {b}");
+                if let Some(fast) = natural_cmp_ascii_fast(a, b) {
+                    assert_eq!(fast, system_natural_cmp(a, b), "{a} {b}");
+                }
+                for c in names {
+                    if natural_cmp(a, b).is_le() && natural_cmp(b, c).is_le() {
+                        assert!(natural_cmp(a, c).is_le(), "{a} {b} {c}");
+                    }
+                }
+            }
+        }
+        assert!(natural_cmp("a2", "a10").is_lt());
     }
 
     #[test]

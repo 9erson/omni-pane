@@ -19,9 +19,11 @@ use omni_core::pdf_markup::baked_object_count;
 use omni_core::pdf_signature::{
     SavedSignature, SignatureCapture, SignatureContent, SignatureFont, SignaturePlacement,
 };
+#[cfg(any(target_os = "macos", test))]
+use omni_core::signature_store::SignatureKeyProvider;
+use omni_core::signature_store::SignatureStore;
 #[cfg(all(not(target_os = "macos"), test))]
 use omni_core::signature_store::SyntheticKeyProvider;
-use omni_core::signature_store::{SignatureKeyProvider, SignatureStore};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -129,7 +131,9 @@ impl PdfView {
             self.signature_error = Some(reason.clone());
             return Err(reason);
         }
+        #[cfg(any(target_os = "macos", test))]
         let store = SignatureStore::new(&crate::files::signatures_dir(), provider);
+        #[cfg(any(target_os = "macos", test))]
         match store.load() {
             Ok(signatures) => {
                 self.cache_signature_contents(&signatures);

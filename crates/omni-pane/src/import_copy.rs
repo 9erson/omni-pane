@@ -20,7 +20,7 @@ pub(crate) async fn place_copy(
         return Ok(copy);
     }
     let name = crate::name(&copy);
-    let answer = cx.update(|cx| cx.prompt_for_new_path(&crate::home(), Some(&name)));
+    let answer = cx.update(|cx| crate::file_dialog::new_path(cx, &crate::home(), Some(&name)));
     let result = match answer.await {
         Ok(Ok(Some(destination))) => {
             let from = copy.clone();

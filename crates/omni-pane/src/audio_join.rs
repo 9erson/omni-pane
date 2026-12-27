@@ -260,12 +260,15 @@ impl Workspace {
     }
 
     fn add_merge_tracks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Add".into()),
-        });
+        let chosen = crate::file_dialog::paths(
+            cx,
+            gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("Add".into()),
+            },
+        );
         cx.spawn_in(window, async move |weak, cx| {
             if let Ok(Ok(Some(paths))) = chosen.await {
                 let _ = weak.update(cx, |this, cx| {

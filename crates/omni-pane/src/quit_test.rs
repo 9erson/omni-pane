@@ -269,6 +269,7 @@ fn a_viewer_save_asks_before_overwriting_a_read_only_file(cx: &mut TestAppContex
     h.set_read_only(false);
 }
 
+#[cfg(target_os = "macos")]
 /// Dock → Quit reaches the app only through the delegate.
 #[gpui::test]
 fn macos_asking_to_terminate_meets_the_same_prompt(cx: &mut TestAppContext) {

@@ -190,6 +190,33 @@ impl<T> MenuDescriptor<T> {
         Self { entries }
     }
 
+    /// Drop the rows `offered` refuses, a submenu left empty, and the
+    /// separators that then divide nothing.
+    pub fn retain(&mut self, offered: impl Fn(&T) -> bool) {
+        let before = self.entries.len();
+        self.entries.retain_mut(|entry| match entry {
+            MenuEntry::Separator => true,
+            MenuEntry::Item(item) => offered(&item.command),
+            MenuEntry::Submenu(sub) => {
+                sub.items.retain(|item| offered(&item.command));
+                !sub.items.is_empty()
+            }
+        });
+        if self.entries.len() == before {
+            return;
+        }
+        let mut divided = true;
+        self.entries.retain(|entry| {
+            let separator = matches!(entry, MenuEntry::Separator);
+            let keep = !(separator && divided);
+            divided = separator;
+            keep
+        });
+        if matches!(self.entries.last(), Some(MenuEntry::Separator)) {
+            self.entries.pop();
+        }
+    }
+
     /// The actionable items in order, skipping separators and submenus.
     pub fn items(&self) -> impl Iterator<Item = &MenuItem<T>> {
         self.entries.iter().filter_map(|entry| match entry {

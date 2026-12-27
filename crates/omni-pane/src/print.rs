@@ -68,6 +68,48 @@ pub(crate) fn print_target(tab: Option<&omni_core::Tab>) -> Option<PrintTarget> 
     }
 }
 
+impl crate::Workspace {
+    /// Print what the active tab shows.
+    pub(crate) fn print_tab(
+        &mut self,
+        target: PrintTarget,
+        w: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.state.current();
+        match target {
+            PrintTarget::Browser => {
+                if let Some(crate::tab_view::TabView::Browser(browser)) = self.views.get(&current) {
+                    browser.update(cx, |browser, cx| {
+                        browser.run_command(crate::browser::BrowserCommand::Print, w, cx)
+                    });
+                }
+            }
+            PrintTarget::Image => {
+                if let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&current) {
+                    let view = view.read(cx);
+                    let Some(job) = view.pixel_job() else {
+                        self.report_toast("Cannot print: the image is not loaded", cx);
+                        return;
+                    };
+                    let edits = view.session_edits();
+                    let pixels = cx.background_executor().spawn(async move {
+                        let pixels = (job.decode)()?;
+                        Ok(PrintContent::Image(edits.apply_to_pixels(pixels, 1.0)))
+                    });
+                    print(w, cx, pixels);
+                }
+            }
+            PrintTarget::Pdf => {
+                if let Some(crate::tab_view::TabView::Pdf(view)) = self.views.get(&current) {
+                    let source = view.update(cx, |view, cx| view.print_source(cx));
+                    print(w, cx, async move { source.await.map(PrintContent::Pdf) });
+                }
+            }
+        }
+    }
+}
+
 /// What one print run draws.
 pub(crate) enum PrintContent {
     /// The image as shown, unsaved edits included.

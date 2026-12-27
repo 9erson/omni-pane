@@ -6,7 +6,12 @@ use std::collections::BTreeMap;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use subsetter::GlyphRemapper;
 
-const FONTS: &str = "/System/Library/Fonts/Supplemental";
+/// What to install where the fonts do not come with the system.
+const ALTERNATIVE: &str = if cfg!(target_os = "linux") {
+    ", nor is a Liberation font in its place"
+} else {
+    ""
+};
 /// Covers scripts the styled faces lack.
 const FALLBACK: &str = "Arial Unicode.ttf";
 
@@ -145,8 +150,8 @@ impl Fonts {
         if let Some(index) = self.0.iter().position(|f| f.file == file) {
             return Ok(index);
         }
-        let data = std::fs::read(format!("{FONTS}/{file}"))
-            .map_err(|_| format!("The font {file} is not installed"))?;
+        let data = crate::system_fonts::read(file)
+            .ok_or_else(|| format!("The font {file} is not installed{ALTERNATIVE}"))?;
         self.0.push(Face {
             file: file.to_owned(),
             data,

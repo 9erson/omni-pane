@@ -646,7 +646,7 @@ impl EpubView {
                             .path()
                             .parent()
                             .map_or_else(crate::home, Path::to_owned);
-                        cx.prompt_for_new_path(&directory, Some(&suggested))
+                        crate::file_dialog::new_path(cx, &directory, Some(&suggested))
                     }) else {
                         return;
                     };
@@ -994,9 +994,11 @@ impl EpubView {
                 );
             for (label, cmd) in [
                 ("Open With…", Command::OpenWith),
-                ("Show in Finder", Command::ShowInFinder),
+                (crate::platform::SHOW_IN_FILE_MANAGER, Command::ShowInFinder),
             ] {
-                nav = nav.child(button(label, cx, move |this, w, cx| this.run(cmd, w, cx)));
+                if crate::platform::offers(&cmd) {
+                    nav = nav.child(button(label, cx, move |this, w, cx| this.run(cmd, w, cx)));
+                }
             }
             nav
         };

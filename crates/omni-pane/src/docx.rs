@@ -4150,7 +4150,11 @@ impl DocxView {
                 return;
             }
             let choice = cx.update(|cx| {
-                cx.prompt_for_new_path(source.parent().unwrap_or(Path::new(".")), Some(&suggested))
+                crate::file_dialog::new_path(
+                    cx,
+                    source.parent().unwrap_or(Path::new(".")),
+                    Some(&suggested),
+                )
             });
             let result = match choice.await {
                 Ok(Ok(Some(path))) => {

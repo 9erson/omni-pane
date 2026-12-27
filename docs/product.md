@@ -6,6 +6,14 @@ Transformations are in the toolbar, and the Inspector informs. Each tab pane dis
 
 Media files stay local and read-only unless a command writes a new file: images inspect and transform, WAV audio edits on a waveform with undo, and local MP4, MOV and M4V play in a Video tab through macOS's native AVKit player — play/pause, timeline seeking, volume and fullscreen come from the native controls — while MKV and WebM open the same tab as an honest unsupported-container card; playback pauses whenever the tab stops being its pane's active tab or the window deactivates, closing the tab stops playback completely, and reopening starts at the beginning because nothing about playback persists.
 
+## Linux and Windows
+
+Both use Ctrl where macOS uses Command, and menus, tooltips and **Keyboard Shortcuts** show the keys that work. Tabs by number are on Alt+1 to Alt+9, and the next and previous pane on Ctrl+Alt+Page Down and Page Up. There is no menu bar: every command is in the palette (Ctrl+K), Quit included. In a terminal, Ctrl belongs to the shell; Ctrl+Shift+K opens the palette, and Ctrl+Shift+C, V and A copy, paste and select all. Windows have the system's own title bar.
+
+What only macOS can do is not offered: web pages, HTML preview and the PDF exports and captures made from them, printing, sharing, speech, recognizing text and subjects in images, colour profiles, camera, scanner and device import, screenshots, New from Clipboard, Open With, video playback, saved signatures, Contacts AutoFill, HEIC, AVIF, Camera RAW and similar image formats, and update checks. A web link opens in the default browser. A score says that engraving is not available and still lists its parts. **Show in Folder** opens the folder an item is in.
+
+On Linux, Move to Trash uses the desktop's trash and can be undone; an item whose volume has no trash stays where it is. File dialogs need a desktop portal, and a missing one is named. PDF stamps and page numbers use Arial, Times New Roman and Courier New, or the Liberation fonts in their place.
+
 ## PDF: split, merge, compare and page tools
 
 **Split PDF…** writes several PDFs from one: page ranges (optionally merged into one), every N pages, one per page, chunks under a size limit, or one per top-level bookmark. A page that alone exceeds the size limit is saved by itself and reported. Outputs are siblings, or go into a new `<name>-split` folder; nothing is overwritten, and cancelling publishes nothing. There is no page cap. Bookmarks and layer visibility are kept; forms, tags, page labels and signatures are not, and the job says which the source had. Chapters starting on one page make one file. Locked PDFs and unsaved edits refuse.

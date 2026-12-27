@@ -57,11 +57,10 @@ fn execute(args: &Args, report: &mut Report) -> Result<(), Failure> {
 /// The app's `presets.toml`, or `--presets`. A broken file is reported and
 /// left alone; the built-ins still work.
 fn library(args: &Args, report: &mut Report) -> PresetLibrary {
-    let path = args.presets.clone().unwrap_or_else(|| {
-        std::env::home_dir()
-            .unwrap_or_else(|| PathBuf::from("/"))
-            .join("Library/Application Support/Omni Pane/presets.toml")
-    });
+    let path = args
+        .presets
+        .clone()
+        .unwrap_or_else(|| omni_core::app_paths::support_dir().join("presets.toml"));
     let library = PresetLibrary::load(&path);
     if let Some(error) = &library.error {
         report.warnings.push(format!(

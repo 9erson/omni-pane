@@ -5,8 +5,8 @@
 //! thin overlay-host pass over these plain values.
 
 use crate::command_registry::{
-    CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_FILES, KEY_CTX_FILES_NON_INPUT,
-    UNBOUND_CHEATSHEET_COMMANDS, UNBOUND_SHORTCUTS, editor_keys, palette_label,
+    KEY_CTX_FILES, KEY_CTX_FILES_NON_INPUT, UNBOUND_CHEATSHEET_COMMANDS, editor_keys,
+    palette_label, unbound_shortcuts,
 };
 use crate::commands::Command;
 use crate::files::{Command as FilesCommand, TableCommand};
@@ -81,7 +81,11 @@ impl ExplorerShortcut {
             parts.push("shift");
         }
         if self.cmd {
-            parts.push("cmd");
+            parts.push(if cfg!(target_os = "macos") {
+                "cmd"
+            } else {
+                "ctrl"
+            });
         }
         parts.push(self.key);
         parts.join("-")
@@ -322,7 +326,7 @@ pub(crate) fn explorer_shortcut_glyph(action: &str) -> Option<String> {
         .find(|e| e.action == action)
         .map(|e| {
             e.display
-                .map(str::to_owned)
+                .map(crate::platform::glyphs)
                 .unwrap_or_else(|| format_key(&e.spec()))
         })
 }
@@ -498,7 +502,7 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
         })
         .into_iter()
         .collect();
-    for &(default, command, _) in GLOBAL_SHORTCUTS {
+    for &(default, command, _) in crate::platform::global_shortcuts() {
         let name = format!("{command:?}");
         let key = overrides
             .get(&name)
@@ -507,7 +511,7 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
         let action = command_name(&command);
         push_entry(&mut sections, categorize(&command), action, key);
     }
-    for &command in UNBOUND_SHORTCUTS {
+    for command in unbound_shortcuts() {
         let key = overrides
             .get(&format!("{command:?}"))
             .filter(|key| crate::commands::valid_shortcut(key));
@@ -571,7 +575,7 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
         // so the cross-section dedup below collapses on the active binding.
         let static_hint = entry
             .display
-            .map(str::to_owned)
+            .map(crate::platform::glyphs)
             .unwrap_or_else(|| format_key(&spec));
         let shortcut = explorer_row_override(entry)
             .and_then(|command| {
@@ -598,7 +602,7 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
     // contexts (e.g. Find Next via ↩ and ⌘G). The Files context is the
     // explorer slice's subject (#300), not a viewer row.
     let mut grouped: Vec<(Command, String, Vec<String>)> = Vec::new();
-    for &(key, command, ctx) in CONTEXT_BINDINGS {
+    for &(key, command, ctx) in crate::platform::context_bindings() {
         if ctx == KEY_CTX_FILES_NON_INPUT || ctx == KEY_CTX_FILES {
             continue;
         }
@@ -633,7 +637,10 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
     }
     // Unbound registry rows (#395): palette commands with no default
     // keybinding still list under Viewers with an empty shortcut column.
-    for &command in UNBOUND_CHEATSHEET_COMMANDS {
+    for &command in UNBOUND_CHEATSHEET_COMMANDS
+        .iter()
+        .filter(|command| crate::platform::offers(command))
+    {
         let Some(action) = palette_label(&command) else {
             continue;
         };
@@ -809,6 +816,7 @@ pub(crate) fn render_overlay_shortcuts(
 mod tests {
     use super::*;
     use crate::command_registry::CommandSpec;
+    use crate::command_registry::{CONTEXT_BINDINGS, GLOBAL_SHORTCUTS};
     use std::collections::HashSet;
 
     fn overrides(entries: &[(&str, &str)]) -> BTreeMap<String, String> {

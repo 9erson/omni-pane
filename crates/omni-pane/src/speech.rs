@@ -114,13 +114,13 @@ mod native {
     pub(super) struct SpeechEngine;
 
     impl SpeechEngine {
-        fn new() -> Option<Self> {
+        pub(super) fn new() -> Option<Self> {
             None
         }
 
-        fn speak(&self, _text: &str, _rate: f32) {}
+        pub(super) fn speak(&self, _text: &str, _rate: f32) {}
 
-        fn stop(&self) {}
+        pub(super) fn stop(&self) {}
     }
 
     pub(super) fn pdf_page_text(_path: &std::path::Path, _page: u32) -> Option<String> {

@@ -215,6 +215,11 @@ impl HtmlSurface {
         }
     }
 
+    /// The page, to place in a pane.
+    pub(crate) fn element(&self) -> Entity<WebView> {
+        self.web.clone()
+    }
+
     pub(crate) fn scroll_to_heading(&self, row: usize, cx: &mut Context<Workspace>) {
         let _ = self.web.read(cx).raw().evaluate_script(&format!(
             "document.querySelectorAll('h1,h2,h3,h4,h5,h6')[{row}]?.scrollIntoView()"
@@ -286,6 +291,26 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    /// The preview's native view, when it shows the text the editor holds now.
+    pub(crate) fn current_html_page(
+        &self,
+        tab: Id,
+        cx: &gpui::App,
+    ) -> Option<crate::web_pdf::LivePage> {
+        use wry::WebViewExtMacOS as _;
+        let preview = self
+            .previews
+            .get(&tab)
+            .filter(|_| self.html_rendered(tab))?;
+        let surface = preview.html.as_ref()?;
+        let revision = self.buffers.get(preview.doc)?.revision();
+        if surface.applied != preview.html_seq || preview.html_revision != revision {
+            return None;
+        }
+        let page = surface.web.read(cx).raw().webview();
+        Some(objc2::rc::Retained::into_super(page))
     }
 
     fn html_surface(&mut self, tab: Id) -> Option<&mut HtmlSurface> {

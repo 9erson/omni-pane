@@ -134,12 +134,15 @@ impl PdfView {
     }
 
     fn pick_merge_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Add PDFs".into()),
-        });
+        let chosen = crate::file_dialog::paths(
+            cx,
+            gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("Add PDFs".into()),
+            },
+        );
         cx.spawn_in(w, async move |weak, cx| {
             let Ok(Ok(Some(paths))) = chosen.await else {
                 return;

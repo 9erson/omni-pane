@@ -50,6 +50,9 @@ use crate::convert_sheet::ConvertSource;
 
 pub(crate) mod remote;
 
+/// A page as a browser tab or an HTML preview shows it.
+pub(crate) type LivePage = Retained<WKWebView>;
+
 /// Which tab an Export as PDF row belongs to. Each row has its own scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
 pub(crate) enum Surface {

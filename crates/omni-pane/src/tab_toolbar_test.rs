@@ -631,6 +631,7 @@ fn advance(cx: &mut TestAppContext, ms: u64) {
     cx.run_until_parked();
 }
 
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn html_preview_follows_the_draft_after_the_debounce(cx: &mut TestAppContext) {
     use crate::html_preview::HtmlLoad;

@@ -83,7 +83,11 @@ pub fn build_new_tab_menu(
     resolve_shortcut: &mut dyn FnMut(&Command, &str) -> Option<String>,
 ) -> MenuDescriptor<Command> {
     let mut entries = Vec::with_capacity(NEW_TAB_MENU_ORDER.len());
-    for command in NEW_TAB_MENU_ORDER.iter().copied() {
+    let offered = NEW_TAB_MENU_ORDER
+        .iter()
+        .copied()
+        .filter(crate::platform::offers);
+    for command in offered {
         // Menu-specific override: the palette keeps "New Tab", but the `+ ▾`
         // dropdown spells out "New Scratch Tab" per the spec.
         let label = if command == Command::NewTab {

@@ -180,7 +180,7 @@ impl Workspace {
                 Ok(1) => "Merged.csv",
                 _ => return,
             };
-            let choice = cx.update(|cx| cx.prompt_for_new_path(&folder, Some(name)));
+            let choice = cx.update(|cx| crate::file_dialog::new_path(cx, &folder, Some(name)));
             if let Ok(Ok(Some(wanted))) = choice.await {
                 let _ = cx.update(|cx| {
                     JobManager::global(cx).update(cx, |jobs, cx| {

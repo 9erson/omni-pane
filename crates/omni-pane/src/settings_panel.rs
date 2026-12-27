@@ -995,7 +995,8 @@ pub(crate) fn render_overlay_settings(
             "PDF",
             &["author", "autofill contacts"],
             &query,
-            vec![
+            {
+                let mut rows = vec![
                                     settings_row(
                         "settings-row-pdf-annotation-author",
                         "PDF annotation author",                    div()
@@ -1024,7 +1025,13 @@ pub(crate) fn render_overlay_settings(
                     ),
                 )
                 .into_any_element(),
-            ],
+            ];
+                // Contacts are macOS's; the row is the last one.
+                if !cfg!(target_os = "macos") {
+                    rows.pop();
+                }
+                rows
+            },
         ))
         .children(settings_section(
             "settings-3d",
@@ -1091,13 +1098,19 @@ pub(crate) fn render_overlay_settings(
                 .into_any_element(),
             ],
         ))
-        .children(settings_section(
-            "settings-updates",
-            "Updates",
-            &["update", "version", "check", "release", "automatic"],
-            &query,
-            crate::update::settings_rows(cx),
-        ))
+        .children(
+            crate::platform::offers(&crate::commands::Command::CheckForUpdates)
+                .then(|| {
+                    settings_section(
+                        "settings-updates",
+                        "Updates",
+                        &["update", "version", "check", "release", "automatic"],
+                        &query,
+                        crate::update::settings_rows(cx),
+                    )
+                })
+                .flatten(),
+        )
         .children(render_logging_section(settings, &query, cx))
         .children(crate::engines::render_section(&query, cx))
         .children(crate::presets_ui::render_section(this, &query, cx))

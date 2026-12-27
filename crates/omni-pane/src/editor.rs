@@ -448,7 +448,8 @@ impl Workspace {
                 .and_then(|p| p.parent())
                 .map(Path::to_owned)
                 .unwrap_or_else(home);
-            let answer = cx.prompt_for_new_path(
+            let answer = crate::file_dialog::new_path(
+                cx,
                 &directory,
                 path.as_ref()
                     .and_then(|p| p.file_name())

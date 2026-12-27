@@ -22,9 +22,9 @@ use omni_core::{Direction, Id, Resource, Settings, image_export::ExportSettings}
 use serde::Deserialize;
 
 use crate::command_registry::{
-    CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_EDITOR_FIND_INPUT, KEY_CTX_EDITOR_INPUT,
-    KEY_CTX_EDITOR_REPLACE_INPUT, TabQuery, UNBOUND_SHORTCUTS, editor_keys, label_context,
-    palette_iter, palette_label, rebindable_shortcuts,
+    KEY_CTX_EDITOR_FIND_INPUT, KEY_CTX_EDITOR_INPUT, KEY_CTX_EDITOR_REPLACE_INPUT, TabQuery,
+    editor_keys, label_context, palette_iter, palette_label, rebindable_shortcuts,
+    unbound_shortcuts,
 };
 use crate::offer::{FileRows, offered};
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
@@ -425,7 +425,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let answer = cx.prompt_for_new_path(&directory, Some(suggested));
+        let answer = crate::file_dialog::new_path(cx, &directory, Some(suggested));
         cx.spawn_in(w, async move |weak, cx| {
             let Ok(Ok(Some(path))) = answer.await else {
                 return;
@@ -658,7 +658,7 @@ fn bind_shortcuts(cx: &mut App) {
     let mut installed: Vec<InstalledBinding> = Vec::new();
     let mut new_defaults = Vec::new();
     let mut bindings = Vec::new();
-    for &(default, command, low_precedence) in GLOBAL_SHORTCUTS {
+    for &(default, command, low_precedence) in crate::platform::global_shortcuts() {
         let name = format!("{command:?}");
         let custom = shortcuts.get(&name).filter(|key| valid_shortcut(key));
         let key = custom.map_or(default, String::as_str);
@@ -671,7 +671,7 @@ fn bind_shortcuts(cx: &mut App) {
             bindings.push(binding);
         }
     }
-    let context_bindings = CONTEXT_BINDINGS
+    let context_bindings = crate::platform::context_bindings()
         .iter()
         .map(|&(key, command, ctx)| KeyBinding::new(key, Run { command }, Some(ctx)));
     let find_roots_bindings = crate::find_roots::FindRootsPanel::key_bindings();
@@ -680,7 +680,7 @@ fn bind_shortcuts(cx: &mut App) {
     // Default editor keys install before the global table, so a user's
     // global override on one of them still wins; editor overrides go last.
     let mut editor_defaults = vec![KeyBinding::new(
-        "cmd-f",
+        crate::platform::key("cmd-f"),
         gpui::NoAction,
         Some(KEY_CTX_EDITOR_INPUT),
     )];
@@ -690,7 +690,7 @@ fn bind_shortcuts(cx: &mut App) {
         crate::command_registry::KEY_CTX_DOC_EDIT_INPUT,
     ] {
         editor_defaults.push(KeyBinding::new(
-            "cmd-enter",
+            crate::platform::key("cmd-enter"),
             gpui_component::input::Enter {
                 secondary: false,
                 shift: false,
@@ -720,13 +720,19 @@ fn bind_shortcuts(cx: &mut App) {
             rows.push(key_binding(&key, Run { command }, Some(ctx), cx));
         }
     }
-    for &command in UNBOUND_SHORTCUTS {
+    for command in unbound_shortcuts() {
         let custom = shortcuts.get(&format!("{command:?}"));
         if let Some(key) = custom.filter(|key| valid_shortcut(key)) {
             installed.push((key.clone(), None, command));
             bindings.push(key_binding(key, Run { command }, None, cx));
         }
     }
+    // A focused terminal leaves the shell's own chords to the shell. A key
+    // the user chose is theirs to take.
+    let shell: Vec<KeyBinding> = crate::platform::shell_keys()
+        .filter(|key| !shortcuts.values().any(|custom| custom == key))
+        .map(|key| KeyBinding::new(key, gpui::NoAction, Some(crate::platform::KEY_CTX_TERMINAL)))
+        .collect();
     // A key another command now holds needs no mask: the newer binding wins.
     let masks: Vec<KeyBinding> = cx
         .try_global::<InstalledShortcuts>()
@@ -755,6 +761,7 @@ fn bind_shortcuts(cx: &mut App) {
             .chain(editor_defaults)
             .chain(new_defaults)
             .chain(bindings)
+            .chain(shell)
             .chain(context_bindings)
             .chain(find_roots_bindings)
             .chain(editor_overrides),
@@ -1109,10 +1116,12 @@ fn key_binding(key: &str, action: impl gpui::Action, ctx: Option<&str>, cx: &App
 /// Keys the component library binds in every text field but the app does not
 /// offer there. `⌘⇧F` and `⌘⌥↑`/`⌘⌥↓` would hide the app's own shortcuts, and
 /// the rest edit or add carets in ways its editors do not support.
-const DROPPED_INPUT_KEYS: &[&str] = &[
-    "cmd-shift-f",
-    "cmd-alt-up",
-    "cmd-alt-down",
+const DROPPED_INPUT_KEYS: &[&str] = &["cmd-shift-f", "cmd-alt-up", "cmd-alt-down"];
+
+/// More of them that only macOS has. Elsewhere these are the usual editing
+/// keys, such as Ctrl+Backspace for a word, or unbound.
+#[cfg(target_os = "macos")]
+const DROPPED_MAC_INPUT_KEYS: &[&str] = &[
     "ctrl-alt-up",
     "ctrl-alt-down",
     "ctrl-b",
@@ -1123,6 +1132,8 @@ const DROPPED_INPUT_KEYS: &[&str] = &[
     "shift-backspace",
     "shift-delete",
 ];
+#[cfg(not(target_os = "macos"))]
+const DROPPED_MAC_INPUT_KEYS: &[&str] = &[];
 
 /// The component library's bindings without [`DROPPED_INPUT_KEYS`], which
 /// also leave the keymap. Runs before the app binds anything.
@@ -1130,6 +1141,8 @@ fn component_bindings(cx: &mut App) -> Vec<KeyBinding> {
     let input = gpui::KeyBindingContextPredicate::parse("Input").expect("valid context");
     let dropped: Vec<Keystroke> = DROPPED_INPUT_KEYS
         .iter()
+        .map(|key| crate::platform::key(key))
+        .chain(DROPPED_MAC_INPUT_KEYS.iter().copied())
         .map(|key| parse_keystroke(key).expect("valid key"))
         .collect();
     let kept: Vec<KeyBinding> = cx
@@ -1412,6 +1425,10 @@ impl Workspace {
             && crate::command_registry::requires_loaded_view(&cmd)
         {
             self.report_toast("This file is open read-only", cx);
+            return;
+        }
+        // Nothing offers these; a shortcut kept from another system may.
+        if !crate::platform::offers(&cmd) {
             return;
         }
         if let Some(name) = palette_label(&cmd) {
@@ -2536,12 +2553,15 @@ impl Workspace {
             }
             Command::OpenFile | Command::OpenFolder => {
                 let folder = matches!(cmd, Command::OpenFolder);
-                let response = cx.prompt_for_paths(PathPromptOptions {
-                    files: !folder,
-                    directories: folder,
-                    multiple: true,
-                    prompt: None,
-                });
+                let response = crate::file_dialog::paths(
+                    cx,
+                    PathPromptOptions {
+                        files: !folder,
+                        directories: folder,
+                        multiple: true,
+                        prompt: None,
+                    },
+                );
                 cx.spawn_in(w, async move |weak, cx| {
                     if let Ok(Ok(Some(paths))) = response.await {
                         let _ = weak.update_in(cx, |this, w, cx| this.open_paths(paths, w, cx));
@@ -2566,12 +2586,15 @@ impl Workspace {
                 }
                 let revision = buffer.revision();
                 let text = buffer.text().to_owned();
-                let answer = cx.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: false,
-                    prompt: Some("Choose JSON Schema".into()),
-                });
+                let answer = crate::file_dialog::paths(
+                    cx,
+                    PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: Some("Choose JSON Schema".into()),
+                    },
+                );
                 cx.spawn_in(w, async move |weak, cx| {
                     let Ok(Ok(Some(paths))) = answer.await else {
                         return;
@@ -2752,45 +2775,8 @@ impl Workspace {
                 }
                 let current = self.state.current();
                 let active = self.state.tab(current);
-                match crate::print::print_target(active) {
-                    Some(crate::print::PrintTarget::Browser) => {
-                        if let Some(crate::tab_view::TabView::Browser(browser)) =
-                            self.views.get(&current)
-                        {
-                            browser.update(cx, |browser, cx| {
-                                browser.run_command(crate::browser::BrowserCommand::Print, w, cx)
-                            });
-                        }
-                    }
-                    Some(crate::print::PrintTarget::Image) => {
-                        if let Some(crate::tab_view::TabView::Image(view)) =
-                            self.views.get(&current)
-                        {
-                            let view = view.read(cx);
-                            let Some(job) = view.pixel_job() else {
-                                self.report_toast("Cannot print: the image is not loaded", cx);
-                                return;
-                            };
-                            let edits = view.session_edits();
-                            let pixels = cx.background_executor().spawn(async move {
-                                let pixels = (job.decode)()?;
-                                Ok(crate::print::PrintContent::Image(
-                                    edits.apply_to_pixels(pixels, 1.0),
-                                ))
-                            });
-                            crate::print::print(w, cx, pixels);
-                        }
-                    }
-                    Some(crate::print::PrintTarget::Pdf) => {
-                        if let Some(crate::tab_view::TabView::Pdf(view)) = self.views.get(&current)
-                        {
-                            let source = view.update(cx, |view, cx| view.print_source(cx));
-                            crate::print::print(w, cx, async move {
-                                source.await.map(crate::print::PrintContent::Pdf)
-                            });
-                        }
-                    }
-                    None => {}
+                if let Some(target) = crate::print::print_target(active) {
+                    self.print_tab(target, w, cx);
                 }
             }
             Command::Viewer(crate::viewer_commands::ViewerCommand::Epub(
@@ -3101,12 +3087,15 @@ impl Workspace {
                         return;
                     };
                     let view = view.clone();
-                    let response = cx.prompt_for_paths(PathPromptOptions {
-                        files: true,
-                        directories: false,
-                        multiple: false,
-                        prompt: None,
-                    });
+                    let response = crate::file_dialog::paths(
+                        cx,
+                        PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: None,
+                        },
+                    );
                     cx.spawn_in(w, async move |weak, cx| {
                         let Ok(Ok(Some(paths))) = response.await else {
                             return;
@@ -3397,7 +3386,7 @@ impl Workspace {
                 .to_path_buf()
         };
         let name = suggested.file_name().unwrap_or_default().to_string_lossy();
-        let answer = cx.prompt_for_new_path(&directory, Some(&name));
+        let answer = crate::file_dialog::new_path(cx, &directory, Some(&name));
         cx.spawn_in(w, async move |this, cx| {
             let Ok(Ok(Some(destination))) = answer.await else {
                 return;
