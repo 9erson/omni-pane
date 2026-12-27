@@ -602,6 +602,8 @@ pub(super) enum Overlay {
     Archive(crate::archive_sheet::ArchiveSheet),
     /// #620: the runtime-only Job Activity Popover.
     Jobs(crate::jobs_popover::JobsPopover),
+    /// The report of a run that crashed (#806).
+    Crash(crate::crash_report::CrashDialog),
 }
 impl Overlay {
     /// The title the dialog shows and is named by.
@@ -623,6 +625,7 @@ impl Overlay {
                 _ => "Edit Metadata",
             },
             Overlay::Archive(_) => "Create Archive",
+            Overlay::Crash(_) => "Omni Pane quit unexpectedly",
         }
     }
 }
@@ -3797,6 +3800,9 @@ impl Workspace {
                     .when(matches!(overlay, Overlay::Archive(_)), |el| {
                         el.child(crate::archive_sheet::render_overlay_archive(overlay, cx))
                     })
+                    .when(matches!(overlay, Overlay::Crash(_)), |el| {
+                        el.child(crate::crash_report::render_overlay_crash(overlay, cx))
+                    })
                     .when(matches!(overlay, Overlay::Jobs(_)), |el| {
                         el.child(crate::jobs_popover::render_overlay_jobs(
                             self, overlay, w, cx,
@@ -3811,18 +3817,20 @@ impl Workspace {
                             el.child(crate::palette::render_overlay_palette(self, overlay, w, cx))
                         },
                     )
-                    .child(
-                        div()
-                            .id("dismiss-overlay")
-                            .role(Role::Button)
-                            .aria_label("Close")
-                            .child("Close")
-                            .map(|el| {
-                                crate::ui::pressable(el, cx, move |this, w, cx| {
-                                    this.close_overlay(w, cx)
-                                })
-                            }),
-                    )
+                    .when(!matches!(overlay, Overlay::Crash(_)), |el| {
+                        el.child(
+                            div()
+                                .id("dismiss-overlay")
+                                .role(Role::Button)
+                                .aria_label("Close")
+                                .child("Close")
+                                .map(|el| {
+                                    crate::ui::pressable(el, cx, move |this, w, cx| {
+                                        this.close_overlay(w, cx)
+                                    })
+                                }),
+                        )
+                    })
                     // A sheet handles its own Escape; this covers focus
                     // resting on the dialog itself.
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {

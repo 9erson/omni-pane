@@ -22,6 +22,7 @@ pub mod comics;
 pub mod convert;
 pub mod copy_name;
 pub mod copy_path;
+pub mod crash;
 pub mod creation_menu;
 pub mod csv;
 pub mod device_import;

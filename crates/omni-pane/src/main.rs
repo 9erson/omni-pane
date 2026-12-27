@@ -49,6 +49,9 @@ mod convert_sheet;
 mod convert_sheet_test;
 mod convert_viewer;
 mod copy_target;
+mod crash_report;
+#[cfg(test)]
+mod crash_report_test;
 #[cfg(test)]
 mod device_dispatch_test;
 mod device_import;
@@ -112,6 +115,7 @@ mod epub_text_export_test;
 mod export_menu_test;
 #[cfg(test)]
 mod export_pdf_test;
+mod external;
 #[cfg(test)]
 mod odt_dispatch_test;
 mod odt_edit;
@@ -730,6 +734,7 @@ fn main() {
         // no logging code panics while it holds them, so the hook cannot wait
         // on its own thread. The chained hook preserves the platform's own
         // crash reporting.
+        crash_report::start(COMMIT, cx);
         let previous_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let message = if let Some(s) = info.payload().downcast_ref::<&str>() {
@@ -743,6 +748,7 @@ fn main() {
                 .location()
                 .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
                 .unwrap_or_else(|| "unknown".to_string());
+            crash_report::record_panic(&message, &location);
             omni_core::observability::error(
                 "omni_pane::panic",
                 "panic",
@@ -805,6 +811,16 @@ fn main() {
                 cx.update(|cx| open_window(None, paths, cx)).await;
             } else {
                 cx.update(|cx| open_paths(paths, cx)).await;
+            }
+            // Behind the restored windows, so nothing waits for it.
+            cx.spawn(async |cx| crash_report::offer(cx).await).detach();
+            // A crash on demand, to exercise the report by hand.
+            #[cfg(debug_assertions)]
+            if std::env::var_os("OMNI_PANE_DEBUG_PANIC").is_some() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                cx.update(|_| panic!("debug panic on demand"));
             }
             // Files from Finder wait here until the windows above exist.
             while let Ok(paths) = rx.recv().await {

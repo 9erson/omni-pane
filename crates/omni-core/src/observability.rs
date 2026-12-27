@@ -63,6 +63,9 @@ pub struct LogEvent {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Value>,
+    /// The process that logged it, so one run's events can be told apart.
+    #[serde(default)]
+    pub pid: u32,
 }
 
 impl LogEvent {
@@ -80,6 +83,7 @@ impl LogEvent {
             event: event.into(),
             message: message.into(),
             fields,
+            pid: std::process::id(),
         }
     }
 }
@@ -367,6 +371,7 @@ mod tests {
             event: "decode_warn".into(),
             message: "bad \"line\"\nnext".into(),
             fields: Some(json!({ "path": "/tmp/a.jpg", "attempt": 2 })),
+            pid: 1,
         };
         let line = format_jsonl(&event);
         assert!(!line.contains('\n'));
