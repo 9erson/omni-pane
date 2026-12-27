@@ -94,8 +94,7 @@ impl ImageView {
             .h_full()
             .flex_shrink_0()
             .border_r_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .map(|rail| crate::ui::chrome_surface(rail, cx))
     }
 
     pub(super) fn frame_strip(&self, cx: &Context<Self>) -> AnyElement {
@@ -169,8 +168,7 @@ impl ImageView {
                 .justify_center()
                 .text_size(px(12.))
                 .cursor_pointer()
-                .when(index == self.transport.frame, |d| d.bg(cx.theme().muted))
-                .hover(|s| s.bg(cx.theme().muted))
+                .map(|d| crate::viewer_shell::rail_item(d, index == self.transport.frame, cx))
                 .child(thumbnail)
                 .child(format!("{} · {delay} ms", index + 1))
                 .on_press(move |_, window, cx| {
@@ -282,8 +280,7 @@ impl ImageView {
             .justify_center()
             .text_size(px(12.))
             .cursor_pointer()
-            .when(index == self.selected_rep, |d| d.bg(cx.theme().muted))
-            .hover(|s| s.bg(cx.theme().muted))
+            .map(|d| crate::viewer_shell::rail_item(d, index == self.selected_rep, cx))
             .child(slot)
             .child((index + 1).to_string())
             .on_press(move |_, window, cx| {

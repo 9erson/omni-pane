@@ -1163,7 +1163,7 @@ impl EpubView {
             .text_color(theme.foreground)
             .text_size(px(13.))
             .overflow_hidden()
-            .child(nav)
+            .child(crate::ui::chrome_surface(div().flex_none().py_1().border_b_1(), cx).child(nav))
             .child(content)
             .children(self.reader.as_ref().and_then(|reader| {
                 let chapter = reader.chapters.get(reader.current)?;

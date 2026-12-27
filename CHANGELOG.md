@@ -10,6 +10,7 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 - Inactive tabs recede so the active one stands out, and the tab strip's controls are icons. (#PR)
 - Toolbar controls hover, focus and show switched-on the same way; switched-on tools no longer use a highlight colour. (#PR)
 - The find bar and the large-file controls sit with the rest of the chrome, and selected text is easier to see in Atom One Light and Catppuccin Mocha. (#PR)
+- Viewer bars, sheet tabs, readers and page rails share the chrome surface, and the chosen sheet, page or frame is shown the same way everywhere. (#PR)
 - The sidebar is easier to scan: heading-like section headers, medium workspace roots, a semibold selected row and a mark on the row for the item open in the active pane. (#PR)
 
 ### Fixed

@@ -1009,7 +1009,10 @@ impl crate::Workspace {
                         .truncate()
                         .cursor_pointer()
                         .text_color(cx.theme().foreground)
-                        .hover(|s| s.bg(cx.theme().background))
+                        .hover({
+                            let fill = crate::ui::hover_fill(cx);
+                            move |s| s.bg(fill)
+                        })
                         .role(Role::Link)
                         .aria_label(h.title.clone())
                         .aria_level(h.level as usize)
@@ -1045,7 +1048,10 @@ impl crate::Workspace {
                         .gap_2()
                         .cursor_pointer()
                         .text_color(cx.theme().foreground)
-                        .hover(|s| s.bg(cx.theme().background))
+                        .hover({
+                            let fill = crate::ui::hover_fill(cx);
+                            move |s| s.bg(fill)
+                        })
                         .role(Role::Link)
                         .aria_label(format!("{label}, {}", if done { "done" } else { "to do" }))
                         .child(render_checkbox(12.0, done, palette))

@@ -2456,14 +2456,19 @@ impl AudioView {
             .id("audio-edit-view")
             .size_full()
             .overflow_y_scroll()
-            .p_4()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(self.render_selection_bar(cx))
-            .when(fixed, |el| el.child(lock_reason))
-            .child("[ pins start · ] pins end · Shift+Click extends · drag a handle to adjust")
-            .child(self.render_analysis(cx))
+            .child(
+                crate::ui::chrome_surface(
+                    div().flex().flex_col().flex_none().gap_3().px_4().py_3(),
+                    cx,
+                )
+                .border_b_1()
+                .child(self.render_selection_bar(cx))
+                .when(fixed, |el| el.child(lock_reason))
+                .child("[ pins start · ] pins end · Shift+Click extends · drag a handle to adjust"),
+            )
+            .child(div().flex_none().p_4().child(self.render_analysis(cx)))
             .into_any_element()
     }
 
@@ -3269,15 +3274,13 @@ impl AudioView {
         // play/pause home and belongs to no group.
         let controls = self.render_control_groups(&control_groups(self.play_gating()), cx);
         let export_note = "Copies use the current stream or A/B range. Edit copies use 16-bit PCM. Audio exports omit original tags, cues and artwork. Lossless conversion cannot recover lost detail.";
-        div()
-            .id("audio-summary")
-            .size_full()
-            .overflow_y_scroll()
-            .p_4()
-            .pb(px(60.))
-            .flex()
-            .flex_col()
-            .gap_2()
+        // The bars above and below the waveform are chrome around it.
+        let bar = |cx: &Context<Self>| {
+            crate::ui::chrome_surface(div().flex().flex_col().flex_none().gap_2().px_4(), cx)
+        };
+        let header = bar(cx)
+            .py_3()
+            .border_b_1()
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -3290,8 +3293,10 @@ impl AudioView {
                     .text_color(cx.theme().muted_foreground)
                     .child(subtitle),
             )
-            .child(self.render_selection_bar(cx))
-            .child(self.render_analysis(cx))
+            .child(self.render_selection_bar(cx));
+        let footer = bar(cx)
+            .py_3()
+            .border_t_1()
             .child(controls)
             .when_some(self.native_edit_refusal(), |el, reason| {
                 el.child(
@@ -3306,7 +3311,23 @@ impl AudioView {
                     .text_color(cx.theme().muted_foreground)
                     .child(export_note),
             )
-            .when_some(self.edit_status.clone(), |el, status| el.child(status))
+            .when_some(self.edit_status.clone(), |el, status| el.child(status));
+        div()
+            .id("audio-summary")
+            .size_full()
+            .overflow_y_scroll()
+            .pb(px(60.))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .flex_none()
+                    .px_4()
+                    .py_2()
+                    .child(self.render_analysis(cx)),
+            )
+            .child(footer)
             .into_any_element()
     }
 
@@ -3389,8 +3410,7 @@ impl AudioView {
             .px_2()
             .py_2()
             .border_t_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().popover)
+            .map(|bar| crate::ui::chrome_surface(bar, cx))
             .text_size(px(12.))
             .when(!shown, |el| el.opacity(0.))
             .child(

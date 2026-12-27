@@ -3155,7 +3155,7 @@ impl DocxView {
             .px_2()
             .py_1()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .map(|bar| crate::ui::chrome_surface(bar, cx))
             .child(field(&self.find.query))
             .child(button(
                 "docx-find-previous",
@@ -3168,6 +3168,9 @@ impl DocxView {
                 button("docx-find-case", "Aa", DocCommand::ToggleMatchCase)
                     .selected(self.find.match_case)
                     .toggled(self.find.match_case)
+                    .when(self.find.match_case, |b| {
+                        crate::ui::selected_surface(b.border_1(), cx)
+                    })
             })
             .child(field(&self.find.replacement))
             .child(button("docx-replace", "Replace", DocCommand::ReplaceMatch))
@@ -4940,7 +4943,8 @@ impl Render for DocxView {
                     .px_2()
                     .py_1()
                     .text_size(px(12.))
-                    .bg(cx.theme().muted)
+                    .border_b_1()
+                    .map(|bar| crate::ui::chrome_surface(bar, cx))
                     .child(join_sentences(&messages)),
             );
         }

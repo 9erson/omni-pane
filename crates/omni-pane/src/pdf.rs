@@ -7156,7 +7156,7 @@ impl PdfView {
             .justify_center()
             .cursor_pointer()
             .overflow_hidden()
-            .when(page == self.current_page, |el| el.bg(cx.theme().accent))
+            .map(|el| crate::viewer_shell::rail_item(el, page == self.current_page, cx))
             .when(selected && page != self.current_page, |el| {
                 el.bg(cx.theme().accent.opacity(0.22))
             })
@@ -7840,7 +7840,8 @@ impl PdfView {
             .w(px(if rail == Rail::Thumbnails { 110. } else { 200. }))
             .flex_shrink_0()
             .max_w(gpui::relative(0.45))
-            .bg(cx.theme().background)
+            .border_r_1()
+            .map(|rail| crate::ui::chrome_surface(rail, cx))
             .text_size(px(13.))
             .child(
                 div()
