@@ -20,6 +20,8 @@ struct Palette {
     accent: u32,
     accent_fg: u32,
     selection: u32,
+    /// Selected text in the editor and fields.
+    text_selection: u32,
     keyword: u32,
     string: u32,
     comment: u32,
@@ -45,6 +47,7 @@ const LIGHT_PALETTES: [Palette; 3] = [
         accent: 0x0969da,
         accent_fg: 0xffffff,
         selection: 0xdde8f8,
+        text_selection: 0xdde8f8,
         keyword: 0xcf222e,
         string: 0x0a3069,
         comment: 0x6e7781,
@@ -71,6 +74,7 @@ const LIGHT_PALETTES: [Palette; 3] = [
         accent: 0x1e66f5,
         accent_fg: 0xeff1f5,
         selection: 0xcad3f5,
+        text_selection: 0xcad3f5,
         keyword: 0x8839ef,
         string: 0x40a02b,
         comment: 0x9ca0b0,
@@ -97,6 +101,7 @@ const LIGHT_PALETTES: [Palette; 3] = [
         accent: 0x4078f2,
         accent_fg: 0xffffff,
         selection: 0xe5e5e6,
+        text_selection: 0xcfdcfa,
         keyword: 0xa626a4,
         string: 0x50a14f,
         comment: 0xa0a1a7,
@@ -126,6 +131,7 @@ const DARK_PALETTES: [Palette; 3] = [
         accent: 0x7aa2f7,
         accent_fg: 0x1a1b26,
         selection: 0x283457,
+        text_selection: 0x283457,
         keyword: 0xbb9af7,
         string: 0x9ece6a,
         comment: 0x565f89,
@@ -152,6 +158,7 @@ const DARK_PALETTES: [Palette; 3] = [
         accent: 0x89b4fa,
         accent_fg: 0x1e1e2e,
         selection: 0x313244,
+        text_selection: 0x45475a,
         keyword: 0xcba6f7,
         string: 0xa6e3a1,
         comment: 0x6c7086,
@@ -178,6 +185,7 @@ const DARK_PALETTES: [Palette; 3] = [
         accent: 0x61afef,
         accent_fg: 0x282c34,
         selection: 0x3e4451,
+        text_selection: 0x3e4451,
         keyword: 0xc678dd,
         string: 0x98c379,
         comment: 0x5c6370,
@@ -258,7 +266,7 @@ fn build_config(p: &Palette) -> Rc<ThemeConfig> {
             "list.background": hex(p.bg),
             "list.active.background": hex(p.selection),
             "list.hover.background": hex(p.surface),
-            "selection.background": hex(p.selection),
+            "selection.background": hex(p.text_selection),
             "caret": hex(p.accent),
         },
         "highlight": {
@@ -1208,6 +1216,25 @@ mod palette_tests {
         };
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_preset_shows_text_selection_and_the_caret_on_the_editor() {
+        for p in LIGHT_PALETTES.iter().chain(&DARK_PALETTES) {
+            // The canvas, and the current line's fill over it.
+            for (surface, color) in [("canvas", p.bg), ("current line", p.surface)] {
+                let selection = contrast(p.text_selection, color);
+                assert!(
+                    selection >= 1.1,
+                    "{} selection on {surface}: {selection}",
+                    p.name
+                );
+                let caret = contrast(p.accent, color);
+                assert!(caret >= 3., "{} caret on {surface}: {caret}", p.name);
+            }
+            let text = contrast(p.fg, p.text_selection);
+            assert!(text >= 4.5, "{} selected text: {text}", p.name);
+        }
     }
 
     #[test]
