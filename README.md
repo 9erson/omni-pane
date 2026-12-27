@@ -95,7 +95,7 @@ On Ubuntu 24.04 (x86_64), with a Rust toolchain:
 
 ```sh
 sudo apt-get install build-essential pkg-config curl python3 librsvg2-bin \
-    libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+    libasound2-dev libfontconfig-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
 scripts/package-linux.sh dist
 scripts/smoke-linux.sh dist/OmniPane-*-linux-x86_64.tar.gz   # needs xvfb and mesa-vulkan-drivers
 ```

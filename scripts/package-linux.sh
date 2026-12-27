@@ -16,7 +16,7 @@ do
 done
 if command -v pkg-config >/dev/null
 then
-    for library in alsa xcb xkbcommon xkbcommon-x11
+    for library in alsa fontconfig xcb xkbcommon xkbcommon-x11
     do
         pkg-config --exists "$library" || missing+=("the development files of $library")
     done
