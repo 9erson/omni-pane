@@ -67,8 +67,11 @@ then
 fi
 if [[ -n "$others" ]]
 then
+    subject="The Linux and Windows builds have"
+    [[ -z "$windows" ]] && subject="The Linux build has"
+    [[ -z "$linux" ]] && subject="The Windows build has"
     others+="
-The Linux and Windows builds have passed an automated launch check only, not a try on real hardware, and lack some macOS features. See [platform support]($repo/blob/main/docs/platforms.md).
+$subject passed an automated launch check only, not a try on real hardware. Some macOS features are missing. See [platform support]($repo/blob/main/docs/platforms.md).
 "
 fi
 
