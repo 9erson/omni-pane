@@ -336,19 +336,17 @@ impl Workspace {
         button(format!("toolbar-{}-{tab}", tool.label))
             .children(tool.icon.map(icon))
             .children(text)
-            .map(|el| bar.highlight(el, stop, cx))
             .aria_label(tool.label.clone())
             .aria_description(tip.clone())
             .when_some(tool.active, |el, on| {
-                el.aria_toggled(crate::ui::toggled(on)).when(on, |el| {
-                    el.bg(cx.theme().accent)
-                        .text_color(cx.theme().accent_foreground)
-                })
+                el.aria_toggled(crate::ui::toggled(on))
+                    .when(on, |el| crate::ui::selected_surface(el, cx))
             })
+            .map(|el| bar.highlight(el, stop, cx))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .map(|el| {
                 if available {
-                    let hover = cx.theme().background;
+                    let hover = crate::ui::hover_fill(cx);
                     crate::ui::pressable(
                         el.cursor_pointer().when(tool.active != Some(true), |el| {
                             el.hover(move |style| style.bg(hover))
@@ -374,7 +372,7 @@ impl Workspace {
     ) -> AnyElement {
         let tab = bar.tab;
         let nav = bar.nav.clone();
-        let hover = cx.theme().background;
+        let hover = crate::ui::hover_fill(cx);
         let el = button(format!("toolbar-group-{id}-{tab}"))
             .relative()
             .when(face.len() == 1, |el| el.px_0p5())
@@ -455,7 +453,7 @@ impl Workspace {
             .aria_expanded(open)
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
         if available {
-            let hover = cx.theme().background;
+            let hover = crate::ui::hover_fill(cx);
             crate::ui::pressable(
                 el.cursor_pointer().hover(move |s| s.bg(hover)),
                 cx,
@@ -495,10 +493,10 @@ impl Workspace {
             .aria_toggled(crate::ui::toggled(view.active));
         // Neutral emphasis on the current segment, never the accent.
         if view.active {
-            let el = el.bg(cx.theme().background).border_color(cx.theme().border);
+            let el = crate::ui::selected_surface(el, cx);
             bar.highlight(el, Stop::View(index), cx).into_any_element()
         } else {
-            let hover = cx.theme().background;
+            let hover = crate::ui::hover_fill(cx);
             crate::ui::pressable(
                 bar.highlight(el, Stop::View(index), cx)
                     .cursor_pointer()
