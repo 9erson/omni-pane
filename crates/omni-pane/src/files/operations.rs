@@ -509,6 +509,23 @@ mod tests {
         assert!(message.contains("another volume") && message.contains("copy"));
     }
 
+    #[test]
+    fn a_folder_is_never_copied_inside_itself() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (from, to) = (dir.path().join("a"), dir.path().join("a/b/a"));
+        fs::create_dir_all(dir.path().join("a/b"))?;
+        let Err(error) = Operation::Copy(from.clone(), to.clone()).run() else {
+            anyhow::bail!("the folder went inside itself");
+        };
+        assert!(error.to_string().contains("inside itself"), "{error}");
+        assert!(!to.exists());
+        // A neighbour whose name merely starts the same is fine.
+        fs::create_dir(dir.path().join("ab"))?;
+        Operation::Copy(from, dir.path().join("ab/a")).run()?;
+        assert!(dir.path().join("ab/a/b").is_dir());
+        Ok(())
+    }
+
     /// Needs two volumes: set `OMNI_TEST_VOLUME` to a mounted scratch volume.
     #[test]
     #[ignore = "needs a mounted scratch volume"]
