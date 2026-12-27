@@ -282,6 +282,8 @@ Editors also offer Toggle Word Wrap in the toolbar, backed by the same command �
 
 ## Find and replace, and editor behavior
 
+The editor canvas is the plain content surface. The find bar sits on the chrome surface with one line under it; its buttons and exact-case toggle hover, focus and show switched-on like toolbar controls. The large read-only viewer keeps its controls on the chrome surface and the file's text on the content surface. Selected text is visible on the canvas and on the current line in every theme preset.
+
 Pressing ⇧⌘F opens Find & Replace Across Roots: a panel overlay with the cursor in its search field that scans every explorer root and favorite in the background while the window stays responsive. Results list matches grouped by file with 1-based line numbers and one-line previews; documents with live buffers are searched by their buffer text. A match-case toggle re-runs the scan, and the panel states plainly when it is still searching, when there are no roots to search, when nothing matched, and when the display cap or a walk cap truncated the list. Nothing about the panel persists into session restore. Activating a result opens the document in the active pane with the cursor on the exact match, reusing one preview tab across consecutive jumps.
 
 Replace All stages replacements into editor buffers and never writes a file: open clean buffers are rewritten as one undo entry per file with every view synced, an unopened file opens as an unsaved tab behind the current one, holding the replaced text for you to review and save, and files with unsaved edits or text that changed since the scan are skipped and reported in a per-file summary while the list refreshes. PDFs and other binary files are not searched.

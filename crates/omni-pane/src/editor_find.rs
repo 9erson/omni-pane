@@ -349,8 +349,10 @@ impl Workspace {
     pub(crate) fn find_bar(&self, tab: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
         let bar = self.find_bars.get(&tab)?;
         let button = |id: &'static str, verb: FindVerb, cx: &mut Context<Self>| {
-            crate::ui::button(id)
+            crate::ui::chrome_button(id, cx)
                 .xsmall()
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .when_some(palette_label(&Command::EditorFind(verb)), |button, name| {
                     button.accessibility_label(name)
                 })
@@ -384,7 +386,7 @@ impl Workspace {
             .child(
                 LiveRegion::new("find-status", bar.status())
                     .min_w(gpui::px(64.))
-                    .text_color(cx.theme().muted_foreground),
+                    .text_color(cx.theme().foreground),
             )
             .child(button("find-prev", FindVerb::Previous, cx).icon(IconName::ChevronUp))
             .child(button("find-next", FindVerb::Next, cx).icon(IconName::ChevronDown))
@@ -394,6 +396,7 @@ impl Workspace {
                     .label("Aa")
                     .selected(bar.exact_case)
                     .toggled(bar.exact_case)
+                    .when(bar.exact_case, |b| crate::ui::selected_surface(b, cx))
             })
             .child(button("find-close", FindVerb::Close, cx).icon(IconName::Close));
         Some(
@@ -404,6 +407,7 @@ impl Workspace {
                 .gap_1()
                 .px_2()
                 .py_1()
+                .bg(cx.theme().muted)
                 .border_b_1()
                 .border_color(cx.theme().border)
                 // The pane body's mouse-down refocuses the editor, which

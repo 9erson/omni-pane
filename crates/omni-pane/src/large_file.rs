@@ -668,14 +668,26 @@ impl Render for LargeFile {
                 }
             }));
         }
+        // The controls sit on the chrome tier, with one line under them; the
+        // file's text and listings stay on the content surface.
+        let mut chrome = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_1()
+            .px_1()
+            .py_1()
+            .bg(cx.theme().muted)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(nav);
         let mut body = div()
             .size_full()
             .flex()
             .flex_col()
             .gap_1()
             .text_size(px(13.))
-            .overflow_hidden()
-            .child(nav);
+            .overflow_hidden();
         if let Some(Mode::Bytes(encoding)) = view.map(|v| &v.mode) {
             let encoding = *encoding;
             let mut controls = bar("page-mode")
@@ -717,7 +729,7 @@ impl Render for LargeFile {
                     .disabled(encoding == mode),
                 );
             }
-            body = body.child(controls);
+            chrome = chrome.child(controls);
         }
         if let Some(view) = view {
             let mut actions = bar("page-actions");
@@ -798,7 +810,10 @@ impl Render for LargeFile {
                 actions =
                     actions.child(button("Compare…", cx, |this, w, cx| this.compare(w, cx)));
             }
-            body = body.child(actions);
+            chrome = chrome.child(actions);
+        }
+        body = body.child(chrome);
+        if let Some(view) = view {
             if let Some(warning) = &view.warning {
                 body = body.child(
                     div()
@@ -887,6 +902,7 @@ impl Render for LargeFile {
                 body = body.child(
                     div().flex_1().min_h_0().font_family("Menlo").child(
                         Textarea::new(&self.input)
+                            .appearance(false)
                             .aria_label(format!(
                                 "{}, read-only",
                                 self.watch
