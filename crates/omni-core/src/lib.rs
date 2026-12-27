@@ -1850,6 +1850,17 @@ font_size = 16
         Ok(())
     }
     #[test]
+    fn an_installed_app_logs_at_info_until_the_user_saves_another_level() -> Result<()> {
+        assert_eq!(Settings::default().log_level, observability::LogLevel::Info);
+        assert_eq!(
+            Settings::parse("")?.log_level,
+            observability::LogLevel::Info
+        );
+        let saved = Settings::parse("log_level = \"off\"\n")?;
+        assert_eq!(saved.log_level, observability::LogLevel::Off);
+        Ok(())
+    }
+    #[test]
     fn settings_logging_defaults_and_roundtrip() -> Result<()> {
         let legacy = Settings::parse("wrap = true\n")?;
         assert_eq!(legacy.log_level, observability::LogLevel::Info);
