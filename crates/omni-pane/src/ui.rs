@@ -128,6 +128,49 @@ pub(crate) fn empty_state(cx: &App, text: impl Into<SharedString>) -> AnyElement
         .into_any_element()
 }
 
+/// Read-only text too long for its dialog: focusable, so the arrow and page
+/// keys scroll it, and read out whole.
+pub(crate) fn scroll_text(
+    id: &'static str,
+    label: &'static str,
+    text: String,
+    height: Pixels,
+    (focus, scroll): (&gpui::FocusHandle, &gpui::ScrollHandle),
+    cx: &App,
+) -> gpui::Stateful<Div> {
+    let keys = scroll.clone();
+    div()
+        .id(id)
+        .role(gpui::Role::Document)
+        .aria_label(label)
+        .aria_value(text.clone())
+        .track_focus(focus)
+        .max_h(height)
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
+        .focus(|style| style.border_color(cx.theme().ring))
+        .bg(cx.theme().muted)
+        .on_key_down(move |event: &gpui::KeyDownEvent, w, cx| {
+            let step = match event.keystroke.key.as_str() {
+                "up" => px(40.),
+                "down" => px(-40.),
+                "pageup" => px(240.),
+                "pagedown" => px(-240.),
+                _ => return,
+            };
+            let mut offset = keys.offset();
+            offset.y = (offset.y + step).clamp(-keys.max_offset().y, px(0.));
+            keys.set_offset(offset);
+            cx.stop_propagation();
+            w.refresh();
+        })
+        .child(text)
+}
+
 /// The shared dialog action row (spec #773): right-aligned, Cancel first
 /// and the main action last.
 pub(crate) fn action_row(buttons: Vec<AnyElement>) -> Div {

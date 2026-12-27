@@ -325,6 +325,9 @@ mod title_strip_test;
 mod toolbar;
 mod tooltip;
 mod ui;
+mod update;
+#[cfg(test)]
+mod update_test;
 mod video;
 mod video_edit;
 mod viewer;

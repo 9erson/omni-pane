@@ -686,7 +686,7 @@ pub(crate) const SETTINGS_PDF_AUTOFILL_ROW_ID: &str = "settings-pdf-autofill";
 
 /// One Settings row (spec #774): the label on the left, the control on the
 /// right.
-fn settings_row(
+pub(crate) fn settings_row(
     label_id: impl Into<gpui::ElementId>,
     label: impl Into<gpui::SharedString>,
     control: impl gpui::IntoElement,
@@ -1090,6 +1090,13 @@ pub(crate) fn render_overlay_settings(
                 )
                 .into_any_element(),
             ],
+        ))
+        .children(settings_section(
+            "settings-updates",
+            "Updates",
+            &["update", "version", "check", "release"],
+            &query,
+            crate::update::settings_rows(cx),
         ))
         .children(render_logging_section(settings, &query, cx))
         .children(crate::engines::render_section(&query, cx))

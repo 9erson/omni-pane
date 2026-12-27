@@ -238,6 +238,7 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             cmd("Search…", Command::Palette),
             cmd("Keyboard Shortcuts", Command::Shortcuts),
             SEP,
+            cmd("Check for Updates…", Command::CheckForUpdates),
             cmd("Report Last Crash…", Command::ReportLastCrash),
         ],
     },
@@ -530,11 +531,17 @@ mod tests {
         let help = menus().last().expect("Help");
         assert_eq!(
             labels(help),
-            vec!["Search…", "Keyboard Shortcuts", "Report Last Crash…"]
+            vec![
+                "Search…",
+                "Keyboard Shortcuts",
+                "Check for Updates…",
+                "Report Last Crash…"
+            ]
         );
         for (label, command) in [
             ("Search…", Command::Palette),
             ("Keyboard Shortcuts", Command::Shortcuts),
+            ("Check for Updates…", Command::CheckForUpdates),
             ("Report Last Crash…", Command::ReportLastCrash),
         ] {
             assert!(help.items.iter().any(

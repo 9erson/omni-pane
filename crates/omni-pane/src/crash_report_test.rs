@@ -27,7 +27,7 @@ pub(crate) fn report() -> CrashReport {
 }
 
 /// Records what would have gone to the browser.
-fn opener(cx: &mut TestAppContext) -> Rc<RefCell<Vec<String>>> {
+pub(crate) fn opener(cx: &mut TestAppContext) -> Rc<RefCell<Vec<String>>> {
     let opened = Rc::new(RefCell::new(Vec::new()));
     let record = opened.clone();
     cx.update(|cx| {
@@ -60,13 +60,13 @@ pub(crate) fn key_press(opened: &Opened, cx: &mut TestAppContext, key: &'static 
 }
 
 /// Tab to the control named `name` and press `key` on it.
-fn press(
+pub(crate) fn press(
     opened: &Opened,
     cx: &mut TestAppContext,
     name: &str,
     key: &'static str,
 ) -> AccessibilityTree {
-    for _ in 0..12 {
+    for _ in 0..60 {
         cx.simulate_keystrokes(opened.1.into(), "tab");
         let tree = AccessibilityTree::read(opened.1, cx);
         if tree

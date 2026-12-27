@@ -137,6 +137,7 @@ pub(super) enum Command {
     ShowAllApps,
     About,
     ReportLastCrash,
+    CheckForUpdates,
     /// #215 tab-strip gesture: promote the baked-in preview tab to a
     /// permanent tab in place (double-click on a preview tab). A no-op on
     /// permanent and pinned tabs.
@@ -605,6 +606,8 @@ pub(super) enum Overlay {
     Jobs(crate::jobs_popover::JobsPopover),
     /// The report of a run that crashed (#806).
     Crash(crate::crash_report::CrashDialog),
+    /// The result of an update check (#815).
+    Update(crate::update::UpdateDialog),
 }
 impl Overlay {
     /// The title the dialog shows and is named by.
@@ -627,6 +630,7 @@ impl Overlay {
             },
             Overlay::Archive(_) => "Create Archive",
             Overlay::Crash(_) => "Omni Pane quit unexpectedly",
+            Overlay::Update(_) => "Software Update",
         }
     }
 }
@@ -1727,6 +1731,10 @@ impl Workspace {
             }
             Command::CloseWindow => self.close_window(w, cx),
             Command::ReportLastCrash => self.report_last_crash(w, cx),
+            Command::CheckForUpdates => {
+                crate::update::check(cx);
+                self.show_update_dialog(w, cx);
+            }
             Command::Minimize => w.minimize_window(),
             Command::HideApp | Command::HideOthers | Command::ShowAllApps | Command::About => {
                 run_app_command(cmd, cx);
@@ -3805,6 +3813,9 @@ impl Workspace {
                     .when(matches!(overlay, Overlay::Crash(_)), |el| {
                         el.child(crate::crash_report::render_overlay_crash(overlay, cx))
                     })
+                    .when(matches!(overlay, Overlay::Update(_)), |el| {
+                        el.child(crate::update::render_overlay_update(overlay, cx))
+                    })
                     .when(matches!(overlay, Overlay::Jobs(_)), |el| {
                         el.child(crate::jobs_popover::render_overlay_jobs(
                             self, overlay, w, cx,
@@ -3819,20 +3830,23 @@ impl Workspace {
                             el.child(crate::palette::render_overlay_palette(self, overlay, w, cx))
                         },
                     )
-                    .when(!matches!(overlay, Overlay::Crash(_)), |el| {
-                        el.child(
-                            div()
-                                .id("dismiss-overlay")
-                                .role(Role::Button)
-                                .aria_label("Close")
-                                .child("Close")
-                                .map(|el| {
-                                    crate::ui::pressable(el, cx, move |this, w, cx| {
-                                        this.close_overlay(w, cx)
-                                    })
-                                }),
-                        )
-                    })
+                    .when(
+                        !matches!(overlay, Overlay::Crash(_) | Overlay::Update(_)),
+                        |el| {
+                            el.child(
+                                div()
+                                    .id("dismiss-overlay")
+                                    .role(Role::Button)
+                                    .aria_label("Close")
+                                    .child("Close")
+                                    .map(|el| {
+                                        crate::ui::pressable(el, cx, move |this, w, cx| {
+                                            this.close_overlay(w, cx)
+                                        })
+                                    }),
+                            )
+                        },
+                    )
                     // A sheet handles its own Escape; this covers focus
                     // resting on the dialog itself.
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {

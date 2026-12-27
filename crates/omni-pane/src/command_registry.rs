@@ -484,6 +484,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec("Show All Apps", Command::ShowAllApps, CommandScope::Always),
     spec("About Omni Pane", Command::About, CommandScope::Always),
     spec(
+        "Check for Updates…",
+        Command::CheckForUpdates,
+        CommandScope::Always,
+    ),
+    spec(
         "Report Last Crash…",
         Command::ReportLastCrash,
         CommandScope::CrashReport,
