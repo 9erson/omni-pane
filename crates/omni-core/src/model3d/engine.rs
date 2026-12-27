@@ -86,7 +86,15 @@ fn plan(
         wanted
     };
     if !available(chosen) {
-        let note = format!("{} is not available on this Mac", chosen.label());
+        let note = format!(
+            "{} is not available on {}",
+            chosen.label(),
+            if cfg!(target_os = "macos") {
+                "this Mac"
+            } else {
+                "this platform"
+            }
+        );
         return (Renderer::Automatic, true, Some(note));
     }
     match chosen {

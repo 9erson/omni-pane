@@ -94,7 +94,7 @@ jobs:
         run: cargo build --locked -p omni-core --target ${{ matrix.target }}
       - name: Build the app
         run: cargo build --locked -p omni-pane --target ${{ matrix.target }}
-      # Proves the package; the release workflow does not know it.
+      # Proves the packages; the release workflow does not know them.
       - name: Package for Linux
         if: runner.os == 'Linux'
         run: scripts/package-linux.sh dist
@@ -104,3 +104,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             xvfb xauth libvulkan1 mesa-vulkan-drivers fonts-dejavu-core
           scripts/smoke-linux.sh dist/OmniPane-*-linux-x86_64.tar.gz
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        run: scripts/package-windows.sh dist
+      - name: Start the Windows package
+        if: runner.os == 'Windows'
+        run: scripts/smoke-windows.sh dist/OmniPane-*-windows-x86_64.zip

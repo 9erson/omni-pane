@@ -43,6 +43,13 @@ pub(crate) const SHOW_IN_FILE_MANAGER: &str = if cfg!(target_os = "macos") {
     "Show in Folder"
 };
 
+/// What the app calls the computer it runs on.
+pub(crate) const THIS_COMPUTER: &str = if cfg!(target_os = "macos") {
+    "this Mac"
+} else {
+    "this computer"
+};
+
 pub(crate) const REVEAL_IN_FILE_MANAGER: &str = if cfg!(target_os = "macos") {
     "Reveal in Finder"
 } else {

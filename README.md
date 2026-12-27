@@ -102,6 +102,20 @@ scripts/smoke-linux.sh dist/OmniPane-*-linux-x86_64.tar.gz   # needs xvfb and me
 
 The script writes `OmniPane-X.Y.Z-linux-x86_64.tar.gz` and its `.sha256`: the app, the PDF library, icons, a desktop entry, licenses and a `README.txt` with the packages it needs. The second one unpacks it and checks that it starts.
 
+### Windows package
+
+> [!WARNING]
+> Not published, and never started on Windows; see [platform support](docs/platforms.md). It lacks what Linux lacks, Move to Trash, Run Python Script and the optional tools too.
+
+In Git Bash on Windows (x86_64), with Python 3, the Visual Studio C++ build tools and a Rust toolchain for `x86_64-pc-windows-msvc`:
+
+```sh
+scripts/package-windows.sh dist
+scripts/smoke-windows.sh dist/OmniPane-*-windows-x86_64.zip
+```
+
+The first script writes `OmniPane-X.Y.Z-windows-x86_64.zip` and its `.sha256`: the app, the PDF library, its icon and the license notices, without an installer or a signature. The second one unpacks it and checks that it starts.
+
 `OMNI_PANE_SMOKE=1` turns a start into that check on any platform: the app uses a temporary data folder, opens and draws one window, loads the PDF library beside it, and exits with 0, or with 1 and the reason.
 
 > [!TIP]

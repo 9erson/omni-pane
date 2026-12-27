@@ -1,0 +1,8 @@
+Omni Pane bundles this third-party component. The full license texts are in
+this folder.
+
+PDFium, https://pdfium.googlesource.com/pdfium
+    Copyright 2014 The PDFium Authors (pdfium.txt), with the components whose
+    licenses are beside it. A separate dynamic library, used unchanged as
+    built by https://github.com/bblanchon/pdfium-binaries, chromium/8206
+    (pdfium-binaries.txt).
