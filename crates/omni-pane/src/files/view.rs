@@ -933,6 +933,9 @@ impl Files {
                 }))
             };
             for &(label, cmd) in &items {
+                if matches!(cmd, TableCommand::Unified(cmd) if !crate::platform::offers(&cmd)) {
+                    continue;
+                }
                 if matches!(
                     cmd,
                     TableCommand::Private(Open)
@@ -2338,6 +2341,7 @@ impl Files {
                     WorkspaceCommand::OpenWith
                 }
                 ExplorerMenuAction::Share => WorkspaceCommand::Share,
+                ExplorerMenuAction::QuickLook => WorkspaceCommand::QuickLook,
                 ExplorerMenuAction::MoveToTrash => WorkspaceCommand::DeleteFile,
                 _ => return true,
             };

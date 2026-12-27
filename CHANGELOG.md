@@ -4,6 +4,10 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 
 ## Unreleased
 
+### Added
+
+- Omni Pane can be built and packaged for Linux (x86_64) with `scripts/package-linux.sh`, with Ctrl shortcuts, the system's title bar, trash and terminal. There is no download yet: it has not been tried on a real machine. It has no web pages, HTML preview, printing, sharing, speech, video playback, score engraving, image text recognition, camera or scanner import, or HEIC and Camera RAW images (#PR)
+
 ### Fixed
 
 - The notes list shows the colour a PDF highlight really has when it draws its own appearance, and refuses to recolour such a highlight instead of risking a crash (#PR)

@@ -57,7 +57,7 @@ jobs:
   ported:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -88,8 +88,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+            pkg-config libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            librsvg2-bin
       - name: Build omni-core
         run: cargo build --locked -p omni-core --target ${{ matrix.target }}
       - name: Build the app
         run: cargo build --locked -p omni-pane --target ${{ matrix.target }}
+      # Proves the package; the release workflow does not know it.
+      - name: Package for Linux
+        if: runner.os == 'Linux'
+        run: scripts/package-linux.sh dist
+      - name: Start the Linux package
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth libvulkan1 mesa-vulkan-drivers fonts-dejavu-core
+          scripts/smoke-linux.sh dist/OmniPane-*-linux-x86_64.tar.gz

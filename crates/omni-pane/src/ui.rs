@@ -2219,12 +2219,14 @@ impl Render for Workspace {
                                     Command::ShowInFinder,
                                     target.clone(),
                                 ))
-                                .child(button(
-                                    "inspector-action-quick-look",
-                                    "Quick Look",
-                                    Command::QuickLook,
-                                    target.clone(),
-                                ))
+                                .children(crate::platform::offers(&Command::QuickLook).then(|| {
+                                    button(
+                                        "inspector-action-quick-look",
+                                        "Quick Look",
+                                        Command::QuickLook,
+                                        target.clone(),
+                                    )
+                                }))
                                 .children(crate::platform::TRASH.then(|| {
                                     button(
                                         "inspector-action-trash",

@@ -63,14 +63,14 @@ Press <kbd>⌘K</kbd> to find any command, or <kbd>⌘/</kbd> for the live Keybo
 
 [Platform support](docs/platforms.md) lists which targets build and why others do not.
 
-Requires macOS with Xcode, a Rust toolchain supporting edition 2024, and Cargo.
+Requires macOS with Xcode, a Rust toolchain supporting edition 2024, and Cargo. [Linux](#linux-package) needs other packages.
 
 ```sh
 cargo test --workspace --locked
 cargo run -p omni-pane
 ```
 
-Quit with <kbd>⌘Q</kbd> to restore the workspace on relaunch; closing a clean window removes it from restoration. Local settings, sessions and draft recovery live in `~/Library/Application Support/Omni Pane`.
+Quit with <kbd>⌘Q</kbd> to restore the workspace on relaunch; closing a clean window removes it from restoration. Local settings, sessions and draft recovery live in `~/Library/Application Support/Omni Pane`, or on Linux in `$XDG_DATA_HOME/Omni Pane` (`~/.local/share/Omni Pane` without it).
 
 ### macOS app bundle
 
@@ -84,7 +84,25 @@ scripts/package-macos.sh debug   # or: release (the default) for an optimized bu
 open "target/Omni Pane.app"
 ```
 
-Both profiles replace the same locally ad hoc signed bundle. It registers Omni Pane as an alternate Finder handler for folders, any file and each family of types it opens, so it appears under **Open With** without taking over a default. Windows and Linux register nothing: there is no installed package for them. Distribution signing and notarization are out of scope for this script.
+Both profiles replace the same locally ad hoc signed bundle. It registers Omni Pane as an alternate Finder handler for folders, any file and each family of types it opens, so it appears under **Open With** without taking over a default. Windows and Linux register nothing by themselves. Distribution signing and notarization are out of scope for this script.
+
+### Linux package
+
+> [!NOTE]
+> Not published. It has started on Ubuntu 24.04 with software rendering, and on no real machine yet; see [platform support](docs/platforms.md). It lacks what only macOS can do, such as web pages, printing, video playback and score engraving ([the list](docs/product.md#linux-and-windows)).
+
+On Ubuntu 24.04 (x86_64), with a Rust toolchain:
+
+```sh
+sudo apt-get install build-essential pkg-config curl python3 librsvg2-bin \
+    libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+scripts/package-linux.sh dist
+scripts/smoke-linux.sh dist/OmniPane-*-linux-x86_64.tar.gz   # needs xvfb and mesa-vulkan-drivers
+```
+
+The script writes `OmniPane-X.Y.Z-linux-x86_64.tar.gz` and its `.sha256`: the app, the PDF library, icons, a desktop entry, licenses and a `README.txt` with the packages it needs. The second one unpacks it and checks that it starts.
+
+`OMNI_PANE_SMOKE=1` turns a start into that check on any platform: the app uses a temporary data folder, opens and draws one window, loads the PDF library beside it, and exits with 0, or with 1 and the reason.
 
 > [!TIP]
 > See [architecture](docs/architecture.md) for ownership boundaries between the two crates.

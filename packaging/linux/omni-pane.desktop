@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Omni Pane
+GenericName=File Workspace
+Comment=Edit, view and convert files beside a terminal
+Exec=omni-pane %F
+Icon=omni-pane
+Terminal=false
+Categories=Utility;TextEditor;Viewer;
+MimeType=text/plain;text/markdown;text/csv;application/json;application/pdf;image/png;image/jpeg;image/webp;image/gif;image/svg+xml;inode/directory;
+StartupNotify=false
+StartupWMClass=omni-pane

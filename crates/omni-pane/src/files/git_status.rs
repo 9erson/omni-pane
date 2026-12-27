@@ -146,10 +146,22 @@ fn work_tree_of(root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// `git`, without the console window Windows would open for it.
+fn git() -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut git = Command::new("git");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut git, CREATE_NO_WINDOW);
+    }
+    git
+}
+
 /// The NUL-delimited porcelain v1 status bytes for `work_tree`, with
 /// untracked files reported individually and the branch header included.
 fn status_query(work_tree: &Path) -> Option<Vec<u8>> {
-    let output = Command::new("git")
+    let output = git()
         .arg("-C")
         .arg(work_tree)
         .args([

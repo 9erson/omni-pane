@@ -25,6 +25,8 @@ A focused terminal keeps Ctrl chords for its shell: off macOS each such default 
 
 `omni_core::file_ops` does what `NSFileManager` does on macOS: rename and copy without ever replacing anything, and move to the FreeDesktop.org trash by renaming only, so a failure leaves the item where it was. `omni-pane::file_dialog` wraps the system's file dialogs and reports a missing desktop portal. `omni-pane::prompt` draws questions where the system has no alerts.
 
+`omni-pane::smoke` is the launch check for packages: `OMNI_PANE_SMOKE=1` gives the run a temporary data folder and exits once a window is drawn and the PDF library beside the executable works. Linux finds that library as `libpdfium.so` in the executable's folder, Windows as `pdfium.dll`.
+
 An annotation with an appearance stream must not be asked for `stroke_color` or given one through pdfium-render: it hands PDFium the wrong kind of object. Use `pdf::markup::annotation_color`.
 
 ## Presentation tools across viewers
