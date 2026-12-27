@@ -27,7 +27,7 @@ A focused terminal keeps Ctrl chords for its shell: off macOS each such default 
 
 `omni-pane::smoke` is the launch check for packages: `OMNI_PANE_SMOKE=1` gives the run a temporary data folder and exits once a window is drawn and the PDF library beside the executable works. Linux finds that library as `libpdfium.so` in the executable's folder, Windows as `pdfium.dll`.
 
-An annotation with an appearance stream must not be asked for `stroke_color` or given one through pdfium-render: it hands PDFium the wrong kind of object. Use `pdf::markup::annotation_color`.
+An annotation with an appearance stream must not be asked for `stroke_color` or given one through pdfium-render: it hands PDFium the wrong kind of object. `omni_core::pdf_markup_color` reads and writes `/C` in the serialized document instead. PDFium adds such a stream to an annotation when its page is first shown and marks it `PDFIUM_HasGeneratedAP`; recolouring drops a marked stream, so it is drawn again, and refuses one without the mark, which another program drew.
 
 ## Presentation tools across viewers
 

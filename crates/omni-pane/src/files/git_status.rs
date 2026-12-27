@@ -16,6 +16,7 @@
 //! from the UI layer; callers spawn [`badges_for_roots`] as background work
 //! so nothing blocks.
 
+use omni_core::file_ops::canonical;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -68,7 +69,7 @@ pub(crate) fn inspector_git_status(path: &Path) -> Option<InspectorGitInfo> {
     let work_tree = work_tree_of(dir)?;
     let output = status_query(&work_tree)?;
     let (branch, states, _) = parse_porcelain_detailed(&output, &work_tree);
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let canon = canonical(path).unwrap_or_else(|_| path.to_path_buf());
     let state = states
         .get(&canon)
         .or_else(|| states.get(path))
@@ -139,7 +140,7 @@ fn work_tree_of(root: &Path) -> Option<PathBuf> {
         if candidate.join(".git").symlink_metadata().is_ok() {
             // Outside any work tree the ancestor walk reaches `/` without a
             // hit; canonicalization also filters a vanished root.
-            return candidate.canonicalize().ok();
+            return canonical(candidate).ok();
         }
         dir = candidate.parent();
     }

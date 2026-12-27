@@ -217,7 +217,7 @@ pub fn remove_staged(path: &Path) {
         // not a user-facing failure).
         if error.kind() != std::io::ErrorKind::NotFound {
             crate::observability::error(
-                "crate::clipboard_import",
+                "omni_core::clipboard_import",
                 "staged_import_cleanup_error",
                 format!("Failed to remove staged clipboard import: {error}"),
                 Some(serde_json::json!({ "path": path.display().to_string() })),

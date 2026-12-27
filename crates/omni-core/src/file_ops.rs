@@ -172,10 +172,21 @@ pub mod trash {
     /// Move `path` to the trash of its own volume and return where it is now.
     /// It is only ever renamed: when that is not possible, it stays.
     pub fn put(path: &Path) -> io::Result<PathBuf> {
-        let path = std::path::absolute(path)?;
+        let path = in_real_folder(path)?;
         let device = fs::symlink_metadata(&path)?.dev();
         let home = crate::app_paths::data_home().join("Trash");
         put_in(&path, &folder(&path, device, home)?)
+    }
+
+    /// The path with its folder's links resolved. Through a link to another
+    /// volume, the link would seem to be that volume's top folder. The item
+    /// itself may be a link, which is what gets moved.
+    fn in_real_folder(path: &Path) -> io::Result<PathBuf> {
+        let path = std::path::absolute(path)?;
+        match (path.parent(), path.file_name()) {
+            (Some(folder), Some(name)) => Ok(fs::canonicalize(folder)?.join(name)),
+            _ => Ok(path),
+        }
     }
 
     /// A trash folder and the folder paths in it are relative to.
@@ -355,6 +366,21 @@ pub mod trash {
             forget(&held[0]);
             assert!(!record.exists());
             assert!(trash.folder.join("info/a b.txt.2.trashinfo").exists());
+        }
+
+        #[test]
+        fn only_the_folder_of_an_item_is_resolved() {
+            let dir = tempfile::tempdir().unwrap();
+            let real = fs::canonicalize(dir.path()).unwrap().join("real");
+            fs::create_dir(&real).unwrap();
+            std::os::unix::fs::symlink("target", real.join("item")).unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(
+                in_real_folder(&link.join("item")).unwrap(),
+                real.join("item")
+            );
+            assert_eq!(in_real_folder(&link).unwrap(), real.with_file_name("link"));
         }
 
         #[test]

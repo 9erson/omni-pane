@@ -35,7 +35,7 @@ pub fn load_explorer_state(path: &Path) -> ExplorerState {
             Ok(state) => state,
             Err(error) => {
                 crate::observability::warn(
-                    "crate::explorer_state",
+                    "omni_core::explorer_state",
                     "explorer_state_load_error",
                     format!("Cannot parse explorer state; using defaults: {error}"),
                     Some(serde_json::json!({
@@ -50,7 +50,7 @@ pub fn load_explorer_state(path: &Path) -> ExplorerState {
         // blocks reading an existing file is worth surfacing.
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             crate::observability::warn(
-                "crate::explorer_state",
+                "omni_core::explorer_state",
                 "explorer_state_load_error",
                 format!("Cannot read explorer state; using defaults: {error}"),
                 Some(serde_json::json!({

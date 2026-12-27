@@ -113,6 +113,7 @@ pub mod pdf_keywords;
 pub mod pdf_layout;
 pub mod pdf_links;
 pub mod pdf_markup;
+pub mod pdf_markup_color;
 pub mod pdf_markup_record;
 pub mod pdf_merge;
 pub mod pdf_metadata;
