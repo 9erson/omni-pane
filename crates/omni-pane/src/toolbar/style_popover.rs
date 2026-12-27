@@ -171,12 +171,7 @@ fn swatch_button(
     face: AnyElement,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let border = if active {
-        cx.theme().ring
-    } else {
-        gpui::transparent_black()
-    };
-    let hover = cx.theme().background;
+    let hover = crate::ui::hover_fill(cx);
     let tip = match &unavailable {
         Some(reason) => format!("{name} · {reason}"),
         None => name.clone(),
@@ -195,12 +190,17 @@ fn swatch_button(
         .justify_center()
         .rounded_sm()
         .border_1()
-        .border_color(border)
+        .border_color(gpui::transparent_black())
+        // A firmer edge than a button's: the face is only a colour dot.
+        .when(active, |el| {
+            crate::ui::selected_surface(el, cx).border_color(cx.theme().muted_foreground)
+        })
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .child(face);
     if available {
         crate::ui::pressable(
-            el.cursor_pointer().hover(move |s| s.bg(hover)),
+            el.cursor_pointer()
+                .when(!active, |el| el.hover(move |s| s.bg(hover))),
             cx,
             move |this, w, cx| close_and_run(this, tab, command, w, cx),
         )
@@ -221,7 +221,7 @@ fn chip_button(
     unavailable: Option<String>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let hover = cx.theme().background;
+    let hover = crate::ui::hover_fill(cx);
     let tip = match &unavailable {
         Some(reason) => format!("{name} · {reason}"),
         None => name.clone(),
@@ -241,14 +241,9 @@ fn chip_button(
         .gap_0p5()
         .rounded_sm()
         .border_1()
-        .border_color(if active {
-            cx.theme().ring
-        } else {
-            cx.theme().border
-        })
-        .when(active, |el| el.bg(cx.theme().accent))
+        .border_color(cx.theme().border)
+        .when(active, |el| crate::ui::selected_surface(el, cx))
         .text_size(px(11.))
-        .when(active, |el| el.text_color(cx.theme().accent_foreground))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .children(active.then(|| Icon::new(IconName::Check).size(px(10.))))
         .child(label);
