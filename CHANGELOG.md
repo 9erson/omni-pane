@@ -6,8 +6,14 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 
 ### Added
 
+- Releases include Linux (x86_64) and Windows (x86_64) downloads with checksums beside the macOS one. Both have only passed an automated launch check and have not been tried on real hardware (#PR)
+
+## 2026-12-27T13:06:47Z
+
+### Added
+
 - Omni Pane can be built and packaged for Linux (x86_64) with `scripts/package-linux.sh`, with Ctrl shortcuts, the system's title bar, trash and terminal. There is no download yet: it has not been tried on a real machine. It has no web pages, HTML preview, printing, sharing, speech, video playback, score engraving, image text recognition, camera or scanner import, or HEIC and Camera RAW images (#827)
-- Omni Pane can be built and packaged for Windows (x86_64) with `scripts/package-windows.sh`. There is no download, and it has never been started on Windows. It lacks what Linux lacks, and Move to Trash, Run Python Script and conversions with optional tools (#827)
+- Omni Pane can be built and packaged for Windows (x86_64) with `scripts/package-windows.sh`. There is no download, and only an automated check has started it. It lacks what Linux lacks, and Move to Trash, Run Python Script and conversions with optional tools (#827)
 
 ### Fixed
 
