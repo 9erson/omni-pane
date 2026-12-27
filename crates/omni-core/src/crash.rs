@@ -262,7 +262,12 @@ impl CrashReport {
             body += &format!(" ({commit})");
         }
         body += &format!(
-            "\n- macOS: {} ({})\n- Kind: {}\n",
+            "\n- {}: {} ({})\n- Kind: {}\n",
+            if cfg!(target_os = "macos") {
+                "macOS"
+            } else {
+                "System"
+            },
             self.macos,
             self.arch,
             self.kind.label()

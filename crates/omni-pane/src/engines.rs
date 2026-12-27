@@ -214,12 +214,10 @@ pub(crate) fn render_section(query: &str, cx: &mut Context<Workspace>) -> Option
             .flex_col()
             .gap_2()
             .child(header)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("Optional tools already on this Mac. Nothing is downloaded."),
-            )
+            .child(div().text_xs().text_color(muted).child(format!(
+                "Optional tools already on {}. Nothing is downloaded.",
+                crate::platform::THIS_COMPUTER
+            )))
             .children(rows)
             .into_any_element(),
     )

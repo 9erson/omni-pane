@@ -6,7 +6,7 @@ Which targets Omni Pane builds for. **Build support is not feature parity:** a t
 | --- | --- |
 | `aarch64-apple-darwin` (macOS, Apple silicon) | Supported, required |
 | `x86_64-unknown-linux-gnu` | Unverified: builds and runs by hand, CI has not confirmed it |
-| `x86_64-pc-windows-msvc` | Unverified: only compiled for `x86_64-pc-windows-gnu`, never started |
+| `x86_64-pc-windows-msvc` | Unverified: only built for `x86_64-pc-windows-gnu`, never started |
 | Everything else, including Intel macOS | Not declared |
 
 "Not declared" means no promise either way.
@@ -17,7 +17,7 @@ CI (`.github/workflows/ci.yml`) checks formatting, builds the locked workspace a
 
 ## CI for Linux and Windows
 
-`.github/workflows/ci.yml` has one job per target, named after its triple, that builds `omni-core` and the app. The Linux job also packages it and starts the package under a virtual display with a software Vulkan driver (`scripts/smoke-linux.sh`). **Neither job has run yet:** GitHub Actions had no budget left when they were added. Until both have passed, what is known comes from the local attempts below, and the release workflow does not build either target.
+`.github/workflows/ci.yml` has one job per target, named after its triple, that builds `omni-core` and the app. The Linux job also packages it and starts the package under a virtual display with a software Vulkan driver (`scripts/smoke-linux.sh`), and the Windows job packages it and starts the package on the runner (`scripts/smoke-windows.sh`). **Neither job has run yet:** GitHub Actions had no budget left when they were added. Until both have passed, what is known comes from the local attempts below, and the release workflow does not build either target.
 
 ## Unverified: Linux
 
@@ -40,8 +40,11 @@ The test suite has parts written for macOS keys and features. On Linux, 1232 tes
 
 The app has **never been started on Windows, and never compiled with MSVC**: no Windows machine or CI run was available on 2026-12-27. What is known:
 
-- `cargo check --locked -p omni-pane --target x86_64-pc-windows-gnu` passes, with MinGW in a Linux container. Windows-only code paths are the same for `x86_64-pc-windows-msvc`; toolchain errors may differ.
+- The app builds for `x86_64-pc-windows-gnu` with MinGW in a Linux container. Windows-only code paths are the same for `x86_64-pc-windows-msvc`; toolchain errors may differ.
 - The `omni-core` tests for saving, replacing, archives, jobs, ODT, RTF, settings, presets and the Explorer's state, built for `x86_64-pc-windows-gnu`, pass under Wine 8. Wine is not Windows: access lists, sharing violations and the Recycle Bin behave differently there.
+
+- `scripts/package-windows.sh dist debug`, for `x86_64-pc-windows-gnu`, compiled and linked the whole app and made the zip, with the icon in the executable. A release package needs the Windows SDK's `fxc.exe` for GPUI's shaders, so it can only be built on Windows, and was not.
+- The launch check has not passed. A build made off Windows cannot draw, and Wine 8 does not load it, for want of `icuuc.dll`, which is part of Windows 10 since version 1703.
 
 MinGW needed links for the mixed-case names of Windows headers and two functions that `unrar` leaves out with it; neither concerns MSVC.
 

@@ -1,0 +1,4 @@
+# Git Bash on Windows runs these, and reads the pinned files byte for byte.
+*.sh text eol=lf
+*.py text eol=lf
+assets/icon.svg text eol=lf

@@ -217,7 +217,13 @@ fn replace(doc: &mut Document, id: ObjectId) -> Result<String, String> {
     if symbolic || base.contains("Symbol") || base.contains("Dingbats") {
         return Err(fail("it is a symbol font"));
     }
-    let (family, bytes) = system_font(&base).ok_or_else(|| fail("no matching font on this Mac"))?;
+    let (family, bytes) = system_font(&base).ok_or_else(|| {
+        fail(if cfg!(target_os = "macos") {
+            "no matching font on this Mac"
+        } else {
+            "no matching font is installed"
+        })
+    })?;
     let face =
         ttf_parser::Face::parse(&bytes, 0).map_err(|_| fail("the system font is unreadable"))?;
     // fsType 2: the licence forbids embedding.
