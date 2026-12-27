@@ -213,7 +213,6 @@ pub(crate) fn render_overlay_crash(overlay: &Overlay, cx: &mut Context<Workspace
         return gpui::div().into_any_element();
     };
     let preview = preview_text(dialog);
-    let scroll = dialog.scroll.clone();
     let button = |id: &'static str| crate::ui::labeled_button(id, gpui_component::Size::Small);
     gpui::div()
         .w(px(520.))
@@ -228,38 +227,16 @@ pub(crate) fn render_overlay_crash(overlay: &Overlay, cx: &mut Context<Workspace
                 .into(),
         ))
         .child(
-            gpui::div()
-                .id("crash-preview")
-                .role(gpui::Role::Document)
-                .aria_label("Crash report")
-                .aria_value(preview.clone())
-                .track_focus(&dialog.preview)
-                .h(px(260.))
-                .overflow_y_scroll()
-                .track_scroll(&dialog.scroll)
-                .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border)
-                .focus(|style| style.border_color(cx.theme().ring))
-                .bg(cx.theme().muted)
-                .text_size(px(11.))
-                .font_family(cx.theme().mono_font_family.clone())
-                .on_key_down(move |event: &gpui::KeyDownEvent, w, cx| {
-                    let step = match event.keystroke.key.as_str() {
-                        "up" => px(40.),
-                        "down" => px(-40.),
-                        "pageup" => px(240.),
-                        "pagedown" => px(-240.),
-                        _ => return,
-                    };
-                    let mut offset = scroll.offset();
-                    offset.y = (offset.y + step).clamp(-scroll.max_offset().y, px(0.));
-                    scroll.set_offset(offset);
-                    cx.stop_propagation();
-                    w.refresh();
-                })
-                .child(preview),
+            crate::ui::scroll_text(
+                "crash-preview",
+                "Crash report",
+                preview,
+                px(260.),
+                (&dialog.preview, &dialog.scroll),
+                cx,
+            )
+            .text_size(px(11.))
+            .font_family(cx.theme().mono_font_family.clone()),
         )
         .child(
             Checkbox::new("crash-include-excerpt")
