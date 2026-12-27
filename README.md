@@ -89,6 +89,15 @@ Both profiles replace the same locally ad hoc signed bundle, which declares alte
 > [!TIP]
 > See [architecture](docs/architecture.md) for ownership boundaries between the two crates.
 
+## Releasing
+
+Releases are built by `.github/workflows/release.yml`. Tagging is a human step.
+
+1. Set the version in `Cargo.toml` (`[workspace.package]`) and both values in `packaging/Info.plist` (`CFBundleShortVersionString`, `CFBundleVersion`), and merge that.
+2. Tag that commit `vX.Y.Z` and push the tag.
+
+The run stops before building if the tag and the three values disagree. It publishes `OmniPane-X.Y.Z-macos-arm64.zip` and its `.sha256`; without the macOS build there is no release. Which targets are expected is listed in `scripts/release-targets.tsv`, following [platform support](docs/platforms.md). A pull request that touches the release workflow or scripts, or a manual run, is a dry run: it uploads the archive and notes as workflow artifacts and publishes nothing.
+
 ### Disk space
 
 Every worktree keeps its own `target/`, several gigabytes each. `scripts/clean-stale-targets.sh` lists the ones idle for two days (`--days N`) and deletes them with `--apply`. It leaves the main checkout and the current worktree alone.

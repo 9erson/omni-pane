@@ -1,0 +1,148 @@
+name: Release
+
+# A vX.Y.Z tag publishes. Pull requests touching the release machinery and
+# manual runs are dry runs: they build, package and write the notes only.
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/package-macos.sh"
+      - "scripts/fetch-verovio.sh"
+      - "scripts/release-*"
+      - "scripts/test-release-scripts.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  gate:
+    name: version gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compare the versions
+        id: version
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          version=$(scripts/release-version.sh "$TAG")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test the release scripts
+        run: scripts/test-release-scripts.sh
+
+  # A further target joins with a matrix entry, a packaging script and its row
+  # in scripts/release-targets.tsv.
+  build:
+    name: package (${{ matrix.target }})
+    needs: gate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-26
+            script: scripts/release-macos-arm64.sh
+            tools: brew install librsvg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      # target/ also holds the fetched PDFium and the built Verovio.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'scripts/package-macos.sh', 'scripts/fetch-verovio.sh') }}
+          restore-keys: release-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Install packaging tools
+        run: ${{ matrix.tools }}
+      - name: Package
+        run: ${{ matrix.script }} dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asset-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  # Runs even when a build failed: the notes name the gap, or fail when the
+  # required target is missing.
+  notes:
+    name: release notes
+    needs: [gate, build]
+    if: ${{ !cancelled() && needs.gate.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: asset-*
+          path: dist
+          merge-multiple: true
+      - name: Write the notes
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        # GitHub's generated change list needs write access, so this preview
+        # lists commits; the publish job writes the notes again with it.
+        run: |
+          previous=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)
+          {
+            echo "_Preview: the published notes carry GitHub's generated change list._"
+            echo
+            git log --no-merges --format='- %s' --max-count=50 ${previous:+"$previous"..}HEAD
+          } > changes.md
+          scripts/release-notes.sh "$VERSION" dist "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$RUN_URL" changes.md > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: notes.md
+
+  publish:
+    name: publish
+    needs: [gate, notes]
+    if: ${{ !cancelled() && needs.notes.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: asset-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" -q .body > changes.md
+          scripts/release-notes.sh "$VERSION" dist "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$RUN_URL" changes.md > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Omni Pane $VERSION" --notes-file notes.md
