@@ -10,6 +10,14 @@ Run `cargo fmt --all -- --check`, `cargo test -p omni-core` and `cargo check -p 
 
 Update the relevant docs when behavior changes. Mark [roadmap](docs/roadmap.md) checks complete only with evidence. Report skipped checks and remaining gaps.
 
+## Changelog
+
+A user-visible change adds its entry to [CHANGELOG.md](CHANGELOG.md) in the same pull request; leave internal-only work (refactors, tests, audits, invisible performance changes) out.
+
+- Add it under `## Unreleased`, in Added, Changed, Fixed, Removed or Security (omit empty ones), in the user's terms, ending with `(#PR)`.
+- After merge, whoever next edits the file or merges moves merged entries under a heading of the pull request's `mergedAt` in UTC (ISO 8601, for example `## 2026-12-26T21:21:23Z`), newest first, below `Unreleased`.
+- Commits without a pull request go under a date-only UTC heading (`## 2026-12-19`), below that day's timestamped headings.
+
 ## Keeping compute low
 
 - Run a cargo command once and keep its output: `cargo test -p omni-pane > target/test.log 2>&1`, then search the log. Do not re-run it to see other lines.
