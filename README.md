@@ -61,6 +61,8 @@ Press <kbd>⌘K</kbd> to find any command, or <kbd>⌘/</kbd> for the live Keybo
 
 ## Getting started
 
+[Platform support](docs/platforms.md) lists which targets build and why others do not.
+
 Requires macOS with Xcode, a Rust toolchain supporting edition 2024, and Cargo.
 
 ```sh
@@ -94,6 +96,7 @@ Every worktree keeps its own `target/`, several gigabytes each. `scripts/clean-s
 ## Documentation
 
 - [Product brief](docs/product.md) — intended UX and behavior
+- [Platform support](docs/platforms.md) — supported, blocked and undeclared targets
 - [Architecture](docs/architecture.md) — module boundaries, invariants and design seams
 - [Roadmap](docs/roadmap.md) — acceptance checks and known limits
 - [Audio](docs/audio.md) — listening, editing, export and FFmpeg support
