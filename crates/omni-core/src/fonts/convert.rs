@@ -51,10 +51,10 @@ pub fn to_sfnt(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
         return Err("This web font expands to more than 64 MB".into());
     }
     // The decoder reads untrusted offsets; a panic is just a bad file.
-    let decoded = std::panic::catch_unwind(|| match kind {
+    let decoded = crate::crash::caught(std::panic::catch_unwind(|| match kind {
         FontContainer::Woff => wuff::decompress_woff1(bytes),
         _ => wuff::decompress_woff2(bytes),
-    })
+    }))
     .map_err(|_| INVALID)?
     .map_err(|_| format!("Invalid {} data", kind.label()))?;
     if decoded.len() as u64 > MAX_FONT_BYTES {

@@ -89,6 +89,9 @@ fn malformed_responses_could_not_be_checked() {
         "{\"tag_name\":\"nightly\"}",
         "{\"tag_name\":\"v1.2\"}",
         "{\"tag_name\":\"v+1.2.3\"}",
+        "{\"tag_name\":\"v01.2.3\"}",
+        "{\"tag_name\":\"v1.02.3\"}",
+        "{\"tag_name\":\"v2.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
         "[1,2]",
     ] {
         assert_eq!(

@@ -1443,6 +1443,11 @@ impl Render for Workspace {
         self.refresh_previews(cx);
         self.sync_html_surfaces(w, cx);
         self.sync_score_views(w, cx);
+        if self.overlay.is_none()
+            && let Some(report) = self.pending_crash.take()
+        {
+            cx.defer_in(w, |this, w, cx| this.offer_crash_report(report, w, cx));
+        }
         // #658: Mounted Volumes follows the system only while the sidebar shows.
         let explorer_visible = self.state.explorer();
         let location = self.path(self.state.current()).cloned();

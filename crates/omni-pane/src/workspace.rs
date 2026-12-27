@@ -398,6 +398,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             zen: Default::default(),
             overlay: None,
+            pending_crash: None,
             overlay_focus: cx.focus_handle(),
             focus_before_overlay: None,
             settings: cx.global::<Preferences>().0.clone(),

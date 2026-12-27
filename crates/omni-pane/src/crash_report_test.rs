@@ -1,11 +1,11 @@
 //! The crash dialog: what it shows, what each press does, and that nothing is
 //! opened before one.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{KeyUpEvent, Keystroke, Role, TestAppContext, VisualTestContext};
-use omni_core::crash::{CrashKind, CrashReport};
+use omni_core::crash::{CrashKind, CrashReport, CrashStore, Marker, RunId};
 
 use crate::accessibility_tree::{AccessibilityTree, Opened, open_workspace};
 use crate::commands::Command;
@@ -183,4 +183,76 @@ fn dismiss_and_escape_close_it_without_opening_anything(cx: &mut TestAppContext)
     let tree = AccessibilityTree::read(window.1, cx);
     assert!(tree.find(Role::Dialog, TITLE).is_none());
     assert!(opened_urls.borrow().is_empty());
+}
+
+#[gpui::test]
+fn a_report_found_at_launch_waits_for_the_open_dialog(cx: &mut TestAppContext) {
+    let window = workspace(cx);
+    window
+        .1
+        .update(cx, |_, w, cx| {
+            window.2.update(cx, |ws, cx| {
+                ws.run(Command::Settings, w, cx);
+                ws.offer_crash_report(report(), w, cx);
+            })
+        })
+        .unwrap();
+    let tree = AccessibilityTree::read(window.1, cx);
+    assert!(tree.find(Role::Dialog, "Settings").is_some());
+    assert!(tree.find(Role::Dialog, TITLE).is_none());
+    cx.simulate_keystrokes(window.1.into(), "escape");
+    let tree = AccessibilityTree::read(window.1, cx);
+    assert!(
+        tree.find(Role::Dialog, TITLE).is_some(),
+        "{}",
+        tree.outline()
+    );
+}
+
+#[gpui::test]
+fn the_marker_outlasts_every_other_quit_observer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CrashStore::new(dir.path());
+    let marker = Marker {
+        pid: 1,
+        started_ms: 1,
+        version: "0.1.0".into(),
+        commit: None,
+        macos: "15.0.0".into(),
+        arch: "aarch64".into(),
+    };
+    store.write_marker(&marker).unwrap();
+    let file = dir.path().join("1-1.marker");
+    let marked_while_saving = Rc::new(Cell::new(false));
+    cx.update(|cx| {
+        crate::crash_report::remove_on_quit(store, marker.run(), cx);
+        // Registered later, as each window's save on quit is.
+        let (seen, file) = (marked_while_saving.clone(), file.clone());
+        cx.on_app_quit(move |_| {
+            seen.set(file.exists());
+            async {}
+        })
+        .detach();
+        cx.shutdown();
+    });
+    assert!(marked_while_saving.get());
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_process_id_reused_after_the_run_began_is_not_that_run() {
+    let mut other = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let run = |started_ms| RunId {
+        pid: other.id(),
+        started_ms,
+    };
+    let reused = crate::crash_report::alive(run(1));
+    let own = crate::crash_report::alive(run(u64::MAX));
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(!reused);
+    assert!(own);
 }

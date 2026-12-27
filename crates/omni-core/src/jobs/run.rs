@@ -90,8 +90,10 @@ impl JobRun {
             context.begin(source, self.stamps.get(index).copied());
             lock(&context.progress).completed = index;
             let before = lock(&context.log).outcomes.len();
-            let result = catch_unwind(AssertUnwindSafe(|| (self.job.work)(&context, source)))
-                .unwrap_or_else(|_| Err("Internal error".into()));
+            let result = crate::crash::caught(catch_unwind(AssertUnwindSafe(|| {
+                (self.job.work)(&context, source)
+            })))
+            .unwrap_or_else(|_| Err("Internal error".into()));
             if result.is_err() && context.is_cancelled() {
                 // Interrupted, not failed: the item has no outcome.
                 cancelled = true;
@@ -163,9 +165,10 @@ impl JobRun {
                         };
                         context.begin(source, self.stamps.get(index).copied());
                         let before = lock(&context.log).outcomes.len();
-                        let result =
-                            catch_unwind(AssertUnwindSafe(|| (self.job.work)(&context, source)))
-                                .unwrap_or_else(|_| Err("Internal error".into()));
+                        let result = crate::crash::caught(catch_unwind(AssertUnwindSafe(|| {
+                            (self.job.work)(&context, source)
+                        })))
+                        .unwrap_or_else(|_| Err("Internal error".into()));
                         if result.is_err() && context.is_cancelled() {
                             // Interrupted, not failed: the item has no outcome.
                             cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
