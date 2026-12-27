@@ -108,13 +108,13 @@ pub fn trace_image(
     let token = CancelToken::new();
     let pipeline = config.build().map_err(|e| e.to_string())?;
     // A panic inside the tracer must not take the job worker down.
-    let document = catch_unwind(AssertUnwindSafe(|| {
+    let document = crate::crash::caught(catch_unwind(AssertUnwindSafe(|| {
         pipeline.run_with_progress(&image, &token, &mut |_| {
             if cancelled() {
                 token.cancel();
             }
         })
-    }))
+    })))
     .map_err(|_| "The tracer could not process this image".to_owned())?;
     check()?;
     let document = document.map_err(|e| e.to_string())?;

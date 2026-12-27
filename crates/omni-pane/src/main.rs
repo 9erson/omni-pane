@@ -447,6 +447,8 @@ struct Workspace {
     focus: FocusHandle,
     zen: omni_core::ZenSidebar,
     overlay: Option<Overlay>,
+    /// A crash report waiting for the open dialog to close.
+    pending_crash: Option<omni_core::crash::CrashReport>,
     /// Held by the overlay's dialog, so Tab stays inside it.
     overlay_focus: gpui::FocusHandle,
     /// What had focus, and on which tab, before the open overlay.
@@ -731,13 +733,13 @@ fn main() {
                 "pid": std::process::id(),
             })),
         );
+        crash_report::start(COMMIT, cx);
         // Log panics to the local JSONL before the previous hook runs, so a
         // crash leaves a trace in the same file as every other event instead
         // of existing only on stderr. Emitting waits for the logger's locks;
         // no logging code panics while it holds them, so the hook cannot wait
         // on its own thread. The chained hook preserves the platform's own
         // crash reporting.
-        crash_report::start(COMMIT, cx);
         let previous_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let message = if let Some(s) = info.payload().downcast_ref::<&str>() {

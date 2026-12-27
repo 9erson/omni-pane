@@ -68,11 +68,19 @@ pub enum CheckResult {
     Failed,
 }
 
+/// The longest version or tag read.
+const VERSION_CAP: usize = 32;
+
 fn version(text: &str) -> Option<[u64; 3]> {
+    if text.len() > VERSION_CAP {
+        return None;
+    }
     let mut parts = text.split('.').map(|part| {
-        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| part.parse::<u64>().ok())
-            .flatten()
+        (!part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0')))
+        .then(|| part.parse::<u64>().ok())
+        .flatten()
     });
     let version = [parts.next()??, parts.next()??, parts.next()??];
     parts.next().is_none().then_some(version)
@@ -140,7 +148,7 @@ pub fn read_release(body: &[u8], current: &str) -> CheckResult {
         return CheckResult::Failed;
     };
     let stable = tag.split(['-', '+']).next().unwrap_or_default();
-    if version(stable).is_none() {
+    if tag.len() > VERSION_CAP || version(stable).is_none() {
         return CheckResult::Failed;
     }
     if response.draft || response.prerelease || stable != tag || !newer(tag, current) {

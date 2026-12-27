@@ -303,3 +303,44 @@ fn a_dead_run_with_a_matching_diagnostic_report_is_a_native_crash() {
     assert_clean(&draft.body);
     assert!(!draft.body.contains("secret"));
 }
+
+#[test]
+fn backtick_spans_are_redacted_unless_they_are_known_code() {
+    assert_eq!(
+        redact_message("unknown field `pin 482913 the last value`, expected `name`"),
+        "unknown field [redacted]"
+    );
+    // A backtick inside the data must not end the span early.
+    assert_eq!(
+        redact_message("unknown field `a`482913`b` in the file"),
+        "unknown field [redacted] in the file"
+    );
+    assert_eq!(redact_message("value `482913"), "value [redacted]");
+    for kept in [
+        "called `Result::unwrap()` on an `Err` value",
+        "assertion `left == right` failed",
+    ] {
+        assert_eq!(redact_message(kept), kept);
+    }
+}
+
+#[test]
+fn a_caught_panic_is_reported_to_the_app() {
+    use std::cell::Cell;
+    thread_local! { static CLEARED: Cell<u32> = const { Cell::new(0) }; }
+    on_caught_panic(|| CLEARED.set(CLEARED.get() + 1));
+    assert!(caught(std::panic::catch_unwind(|| 1)).is_ok());
+    assert_eq!(CLEARED.get(), 0);
+    assert!(caught(std::panic::catch_unwind(|| panic!("bad file"))).is_err());
+    assert_eq!(CLEARED.get(), 1);
+}
+
+#[test]
+fn a_panic_record_without_a_marker_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CrashStore::new(dir.path());
+    let orphan = marker(5, 100).run();
+    store.write_panic(orphan, &PanicRecord::default()).unwrap();
+    assert_eq!(store.take_crash(|_| false, &[], dir.path()), None);
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+}

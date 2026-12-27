@@ -370,7 +370,7 @@ const VOCABULARY: &str = "a an and any are arithmetic as assertion at attempt at
     multiply mutex poisoned channel already denied permission such directory file path custom \
     invaliddata invalidinput notfound permissiondenied alreadyexists timedout interrupted \
     unexpectedeof wouldblock brokenpipe other uncategorized unsupported outofmemory \
-    parseinterror utf8error fromutf8error recverror senderror poisonerror borrowerror \
+    unknown field variant parseinterror utf8error fromutf8error recverror senderror poisonerror borrowerror \
     borrowmuterror joinerror accesserror tryfromsliceerror tryfrominterror";
 
 /// Whether a word is part of the message's grammar rather than its data.
@@ -396,6 +396,21 @@ fn safe_token(token: &str) -> bool {
         return true;
     }
     CODE_PATHS.contains(&token) || known(token) || token.strip_suffix("'t").is_some_and(known)
+}
+
+/// What a panic message may show between backticks, as a whole.
+fn code_span(span: &str) -> bool {
+    CODE_PATHS.contains(&span)
+        || [
+            "None",
+            "Some",
+            "Ok",
+            "Err",
+            "left == right",
+            "left != right",
+            "async fn",
+        ]
+        .contains(&span)
 }
 
 /// The first line of a panic message with quoted text replaced and every word
@@ -425,7 +440,26 @@ pub fn redact_message(message: &str) -> String {
     while let Some(c) = chars.next() {
         let opens_quote = c == '"' || (c == '\'' && !previous.is_alphanumeric());
         previous = c;
-        if opens_quote {
+        if c == '`' {
+            flush(&mut token, &mut out);
+            let rest: String = chars.clone().collect();
+            let end = match rest.find('`') {
+                Some(end) if code_span(&rest[..end]) => {
+                    out += &format!("`{}`", &rest[..end]);
+                    Some(end)
+                }
+                // Data may hold backticks of its own, so nothing up to the
+                // last one on the line can be told apart from it.
+                _ => {
+                    out.push_str(REDACTED);
+                    rest.rfind('`')
+                }
+            };
+            let skipped = end.map_or(rest.len(), |end| end + 1);
+            for _ in rest[..skipped].chars() {
+                chars.next();
+            }
+        } else if opens_quote {
             flush(&mut token, &mut out);
             // To the matching quote, or the end of the line without one.
             while let Some(inner) = chars.next() {
@@ -436,7 +470,7 @@ pub fn redact_message(message: &str) -> String {
                 }
             }
             out.push_str(REDACTED);
-        } else if c.is_whitespace() || "`(){}[],;=<>".contains(c) {
+        } else if c.is_whitespace() || "(){}[],;=<>".contains(c) {
             // `()` after a path belongs to it.
             if c == '(' && token.contains("::") && chars.peek() == Some(&')') {
                 token.push_str("()");
@@ -568,6 +602,24 @@ pub fn excerpt(log: &str, run: RunId) -> Vec<String> {
     lines.into_iter().skip(skipped).map(|line| line.1).collect()
 }
 
+static SURVIVED: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// What [`caught`] tells the app, once it records panics.
+pub fn on_caught_panic(clear: fn()) {
+    let _ = SURVIVED.set(clear);
+}
+
+/// Wrap every `catch_unwind` the app survives: the panic it caught is not a
+/// crash, so its record must not outlive it.
+pub fn caught<T>(result: std::thread::Result<T>) -> std::thread::Result<T> {
+    if result.is_err()
+        && let Some(clear) = SURVIVED.get()
+    {
+        clear();
+    }
+    result
+}
+
 /// The crash folder under the app's data folder.
 #[derive(Clone, Debug)]
 pub struct CrashStore {
@@ -613,6 +665,26 @@ impl CrashStore {
 
     pub fn write_panic(&self, run: RunId, record: &PanicRecord) -> std::io::Result<()> {
         write_json(&self.file(run, "panic"), record)
+    }
+
+    /// The run survived its panic.
+    pub fn clear_panic(&self, run: RunId) {
+        let _ = std::fs::remove_file(self.file(run, "panic"));
+    }
+
+    /// Panic records whose marker is gone can never be reported.
+    fn remove_orphans(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+            // The marker is written before anything can panic.
+            if path.extension().is_some_and(|e| e == "panic")
+                && !path.with_extension("marker").exists()
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 
     /// A clean quit.
@@ -669,6 +741,7 @@ impl CrashStore {
             }
             self.remove(run);
         }
+        self.remove_orphans();
         if let Some(report) = &found {
             let _ = write_json(&self.last_path(), report);
         }

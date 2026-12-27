@@ -10,6 +10,7 @@ use crate::accessibility_tree::{AccessibilityTree, Opened, open_workspace};
 use crate::commands::Command;
 use crate::crash_report_test::{opener, press};
 use crate::update::Fetcher;
+use omni_core::update::UpdateState;
 
 pub(crate) const DOWNLOAD: &str =
     "https://github.com/9erson/omni-pane/releases/download/v9.0.0/OmniPane-9.0.0-macos-arm64.zip";
@@ -133,7 +134,11 @@ fn toasts(window: &Opened, cx: &mut TestAppContext) -> Vec<String> {
 
 /// A day later, as far as the gate can tell.
 fn next_day(cx: &mut TestAppContext) {
-    cx.update(|cx| crate::update::status(cx).saved.last_check_ms = Some(0));
+    cx.update(|cx| {
+        let status = crate::update::status(cx);
+        status.saved.last_check_ms = Some(0);
+        status.saved.save(&crate::update::state_file()).unwrap();
+    });
 }
 
 #[gpui::test]
@@ -190,4 +195,34 @@ fn switched_off_the_app_asks_nothing_on_its_own(cx: &mut TestAppContext) {
     let tree = run(&window, cx, Command::CheckForUpdates);
     assert!(says(&tree, "Omni Pane 9.0.0 is available"));
     tree.node(Role::Button, "Later");
+}
+
+/// Another running copy writes `change` to the shared state file.
+fn another_copy(cx: &mut TestAppContext, change: impl FnOnce(&mut UpdateState)) {
+    cx.update(|cx| {
+        let mut state = crate::update::status(cx).saved.clone();
+        change(&mut state);
+        state.save(&crate::update::state_file()).unwrap();
+    });
+}
+
+#[gpui::test]
+fn another_copys_check_and_announcement_count_here(cx: &mut TestAppContext) {
+    let asked = fetcher(cx, Some(newer_release()));
+    let window = workspace(cx);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    another_copy(cx, |state| state.last_check_ms = Some(now));
+    cx.update(|cx| crate::update::status(cx).saved.last_check_ms = None);
+    automatic(&window, cx);
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "the other copy just asked");
+
+    next_day(cx);
+    another_copy(cx, |state| state.last_notified = Some("9.0.0".into()));
+    cx.update(|cx| crate::update::status(cx).saved.last_notified = None);
+    automatic(&window, cx);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert!(toasts(&window, cx).is_empty(), "the other copy said so");
 }

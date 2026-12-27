@@ -62,7 +62,7 @@ fn curl() -> Option<Vec<u8>> {
     (read.is_ok() && status.success()).then_some(body)
 }
 
-fn state_file() -> PathBuf {
+pub(crate) fn state_file() -> PathBuf {
     crate::support().join("update.json")
 }
 
@@ -122,9 +122,19 @@ pub(crate) fn schedule(cx: &mut gpui::AsyncApp) -> gpui::Task<()> {
     })
 }
 
+/// Take in what another running copy has written since.
+fn reload(cx: &mut App) {
+    let disk = UpdateState::load(&state_file(), CURRENT);
+    let saved = &mut status(cx).saved;
+    saved.last_check_ms = disk.last_check_ms.or(saved.last_check_ms);
+    saved.last_result = disk.last_result.or(saved.last_result.take());
+    saved.last_notified = disk.last_notified.or(saved.last_notified.take());
+}
+
 /// Check now if an automatic check is allowed and due.
 pub(crate) fn tick(cx: &mut App) {
     let enabled = cx.global::<crate::Preferences>().0.check_for_updates;
+    reload(cx);
     let last = status(cx).saved.last_check_ms;
     if omni_core::update::due(enabled, last, now_ms()) {
         start(false, cx);
@@ -145,6 +155,8 @@ fn start(manual: bool, cx: &mut App) {
         return;
     }
     status.checking = true;
+    reload(cx);
+    let status = self::status(cx);
     status.saved.last_check_ms = Some(now_ms());
     save(cx);
     cx.refresh_windows();
@@ -163,6 +175,7 @@ fn start(manual: bool, cx: &mut App) {
 }
 
 fn finish(result: CheckResult, cx: &mut App) {
+    reload(cx);
     let status = status(cx);
     let manual = std::mem::take(&mut status.manual);
     status.checking = false;

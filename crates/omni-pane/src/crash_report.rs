@@ -51,12 +51,29 @@ pub(crate) fn start(commit: Option<&str>, cx: &App) {
     }
     let run = marker.run();
     let _ = CURRENT.set((store.clone(), run));
+    omni_core::crash::on_caught_panic(clear_panic);
+    remove_on_quit(store, run, cx);
+}
+
+pub(crate) fn remove_on_quit(store: CrashStore, run: RunId, cx: &App) {
     cx.on_app_quit(move |_| {
-        store.remove(run);
-        async {}
+        // Removed only once polled, which is after every quit observer has
+        // run: a crash while one saves is still a crash.
+        let store = store.clone();
+        async move { store.remove(run) }
     })
     .detach();
 }
+
+/// The process outlived its panic, so that panic was not the crash.
+fn clear_panic() {
+    if let Some((store, run)) = CURRENT.get() {
+        store.clear_panic(*run);
+    }
+}
+
+/// A fatal panic ends the process long before this.
+const SURVIVED_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Called by the panic hook, whatever the log settings. Must not panic.
 pub(crate) fn record_panic(message: &str, location: &str) {
@@ -69,6 +86,11 @@ pub(crate) fn record_panic(message: &str, location: &str) {
     }
     let backtrace = std::backtrace::Backtrace::force_capture().to_string();
     let _ = store.write_panic(*run, &PanicRecord::new(message, location, &backtrace));
+    // A thread that nothing catches can die while the app carries on.
+    let _ = std::thread::Builder::new().spawn(|| {
+        std::thread::sleep(SURVIVED_AFTER);
+        clear_panic();
+    });
 }
 
 fn macos_version() -> String {
@@ -80,7 +102,7 @@ fn macos_version() -> String {
 }
 
 /// Whether the run that wrote a marker is still going.
-fn alive(run: RunId) -> bool {
+pub(crate) fn alive(run: RunId) -> bool {
     if run.pid == std::process::id() {
         // An earlier run may have had this process id.
         return CURRENT.get().is_some_and(|(_, current)| *current == run);
@@ -90,7 +112,33 @@ fn alive(run: RunId) -> bool {
     };
     // SAFETY: signal 0 only asks whether the process exists.
     let sent = unsafe { libc::kill(pid, 0) };
-    sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    let exists = sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    // A process that began after the run did has only its number. The second
+    // of slack is for a clock that stepped.
+    exists
+        && process_start_ms(pid).is_none_or(|began| began <= run.started_ms.saturating_add(1_000))
+}
+
+/// When the process now holding `pid` began, if macOS will say.
+fn process_start_ms(pid: i32) -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: the buffer is the struct this flavor fills, and its size.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    // SAFETY: the whole struct was written.
+    let info = unsafe { info.assume_init() };
+    Some(info.pbi_start_tvsec * 1_000 + info.pbi_start_tvusec / 1_000)
 }
 
 /// The rotated backup, then the active log.
@@ -130,7 +178,7 @@ fn show_in_front(report: CrashReport, cx: &mut App) {
     let _ = window.update(cx, |_, w, cx| {
         let root = gpui_component::Root::read(w, cx).view().clone();
         if let Ok(workspace) = root.downcast::<Workspace>() {
-            workspace.update(cx, |this, cx| this.show_crash_report(report, w, cx));
+            workspace.update(cx, |this, cx| this.offer_crash_report(report, w, cx));
         }
     });
 }
@@ -154,6 +202,21 @@ impl Workspace {
         if let Some(report) = store().last() {
             self.show_crash_report(report, w, cx);
         }
+    }
+
+    /// The report found at launch. It never takes the place of a dialog the
+    /// user has open; it follows once that one closes.
+    pub(crate) fn offer_crash_report(
+        &mut self,
+        report: CrashReport,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() {
+            self.pending_crash = Some(report);
+            return;
+        }
+        self.show_crash_report(report, w, cx);
     }
 
     pub(crate) fn show_crash_report(

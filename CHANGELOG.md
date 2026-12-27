@@ -6,8 +6,8 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 
 ### Added
 
-- Help > Check for Updates… and a Settings "Updates" section say whether a newer release exists, show its notes and open the download with install steps; Omni Pane also checks once a day and announces a new version once, which "Check for updates automatically" switches off (#PR)
-- After a crash, including a segfault or abort, the next launch shows a redacted report you can dismiss, copy or open as a GitHub issue draft, and Help > Report Last Crash… shows it again; nothing is sent unless you press a button (#PR)
+- Help > Check for Updates… and a Settings "Updates" section say whether a newer release exists, show its notes and open the download with install steps; Omni Pane also checks once a day and announces a new version once, which "Check for updates automatically" switches off (#826)
+- After a crash, including a segfault or abort, the next launch shows a redacted report you can dismiss, copy or open as a GitHub issue draft, and Help > Report Last Crash… shows it again; nothing is sent unless you press a button (#826)
 
 ## 2026-12-27T05:26:52Z
 
