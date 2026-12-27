@@ -8,6 +8,10 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 
 - Version tags publish a GitHub Release with a downloadable, unsigned macOS build and its checksum (#PR)
 
+### Changed
+
+- A new app icon showing split panes replaces the "OP" placeholder (#PR)
+
 ## 2026-12-26T21:21:23Z
 
 ### Changed
