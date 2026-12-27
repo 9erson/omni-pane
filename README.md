@@ -84,7 +84,7 @@ scripts/package-macos.sh debug   # or: release (the default) for an optimized bu
 open "target/Omni Pane.app"
 ```
 
-Both profiles replace the same locally ad hoc signed bundle, which declares alternate Finder handlers for files and folders. Distribution signing and notarization are out of scope for this script.
+Both profiles replace the same locally ad hoc signed bundle. It registers Omni Pane as an alternate Finder handler for folders, any file and each family of types it opens, so it appears under **Open With** without taking over a default. Windows and Linux register nothing: there is no installed package for them. Distribution signing and notarization are out of scope for this script.
 
 > [!TIP]
 > See [architecture](docs/architecture.md) for ownership boundaries between the two crates.

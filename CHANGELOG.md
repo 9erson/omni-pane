@@ -7,6 +7,7 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 ### Added
 
 - Version tags publish a GitHub Release with a downloadable, unsigned macOS build and its checksum (#PR)
+- Finder offers Omni Pane under Open With for the file types it opens, without taking over any default (#PR)
 
 ### Changed
 

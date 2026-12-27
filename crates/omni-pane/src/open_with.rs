@@ -114,6 +114,30 @@ pub(crate) fn build_submenu(default: Option<&AppEntry>, handlers: &[AppEntry]) -
     rows
 }
 
+/// The application bundle holding `executable`, if it is in one.
+fn bundle_of(executable: &Path) -> Option<PathBuf> {
+    executable
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|ext| ext == "app"))
+        .map(Path::to_owned)
+}
+
+/// Omni Pane is registered for the files it opens, but offering to open them
+/// with itself is noise. Folders keep every handler.
+fn without_running_app(
+    mut handlers: Vec<AppEntry>,
+    running: Option<&Path>,
+    files: &[&Path],
+) -> Vec<AppEntry> {
+    if let Some(running) = running
+        && !files.iter().any(|file| file.is_dir())
+    {
+        let running = canonical_key(running);
+        handlers.retain(|app| canonical_key(&app.bundle_path) != running);
+    }
+    handlers
+}
+
 /// The argv for the `open -a` fallback launch: the application bundle
 /// followed by every target file, in resolution order.
 pub(crate) fn open_a_args(app: &Path, files: &[PathBuf]) -> Vec<String> {
@@ -345,16 +369,14 @@ pub(crate) fn discover_apps(files: &[PathBuf]) -> Vec<SubmenuItem> {
             }
         })
         .collect();
+    let running = std::env::current_exe().ok().and_then(|exe| bundle_of(&exe));
+    handlers = without_running_app(handlers, running.as_deref(), &existing);
     let default_entry = default.map(|bundle_path| AppEntry {
         name: app_name_from_bundle(&bundle_path),
         bundle_path,
     });
-    if let Some(default_app) = &default_entry {
-        handlers.push(default_app.clone());
-    }
-    // build_submenu re-dedupes and orders; passing the default here both
-    // positions and annotates it, while handlers keep the full registry
-    // (minus duplicates) for the sorted remainder.
+    // build_submenu dedupes and orders: the default is positioned and
+    // annotated, the other handlers sorted after it.
     build_submenu(default_entry.as_ref(), &handlers)
 }
 
@@ -437,6 +459,48 @@ mod tests {
         let path = dir.join(format!("{name}.app"));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn the_running_app_is_not_offered_for_files_but_stays_default_and_folder_handler() {
+        let dir = tempfile::tempdir().unwrap();
+        let running = create_bundle(dir.path(), "Omni Pane");
+        let file = dir.path().join("a.md");
+        std::fs::write(&file, b"a").unwrap();
+        let handlers = vec![
+            app("Omni Pane", running.to_str().unwrap()),
+            app("BBEdit", "/Applications/BBEdit.app"),
+        ];
+        let names = |apps: Vec<AppEntry>| apps.into_iter().map(|a| a.name).collect::<Vec<_>>();
+        let files = [file.as_path()];
+        let offered = without_running_app(handlers.clone(), Some(&running), &files);
+        assert_eq!(names(offered.clone()), vec!["BBEdit"]);
+        // Made the default by the user, it is still shown as the default.
+        let rows = build_submenu(Some(&handlers[0]), &offered);
+        assert_eq!(
+            labels(&rows),
+            vec!["Omni Pane (default)", "BBEdit", "<sep>", OTHER_LABEL]
+        );
+        let folders = [dir.path()];
+        assert_eq!(
+            names(without_running_app(
+                handlers.clone(),
+                Some(&running),
+                &folders
+            )),
+            vec!["Omni Pane", "BBEdit"]
+        );
+        // Run outside a bundle there is nothing to drop.
+        assert_eq!(without_running_app(handlers, None, &files).len(), 2);
+    }
+
+    #[test]
+    fn the_running_bundle_is_found_above_its_executable() {
+        assert_eq!(
+            bundle_of(Path::new("/A/Omni Pane.app/Contents/MacOS/omni-pane")),
+            Some(PathBuf::from("/A/Omni Pane.app"))
+        );
+        assert_eq!(bundle_of(Path::new("/repo/target/debug/omni-pane")), None);
     }
 
     #[test]
