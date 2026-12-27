@@ -18,6 +18,8 @@ test -r "$changes"
 
 table=""
 checksums=""
+linux=""
+windows=""
 while IFS=$'\t' read -r target status pattern reason
 do
     [[ -z "$target" || "$target" == \#* ]] && continue
@@ -29,6 +31,10 @@ do
     then
         row="Available: \`$asset\`"
         checksums+=$(cat "$assets/$asset.sha256")$'\n'
+        case "$target" in
+            *linux*) linux=$asset ;;
+            *windows*) windows=$asset ;;
+        esac
     elif [[ "$status" == required ]]
     then
         echo "No $asset: the required target $target is missing, so nothing is released" >&2
@@ -38,6 +44,33 @@ do
     fi
     table+="| \`$target\` | $row |"$'\n'
 done < "$targets"
+
+# How to install only what there is a download for.
+others=""
+if [[ -n "$linux" ]]
+then
+    others+="
+## Install on Linux
+
+1. Unpack it: \`tar -xzf $linux\`.
+2. Run \`./omni-pane\` from the unpacked folder. Its \`README.txt\` names the packages it needs, among them a Vulkan driver and X11 or XWayland.
+"
+fi
+if [[ -n "$windows" ]]
+then
+    others+="
+## Install on Windows
+
+1. Unzip the whole folder and start \`omni-pane.exe\`. There is no installer.
+2. The build is not signed, so Windows may ask before the first start. Its \`README.txt\` names what it needs.
+"
+fi
+if [[ -n "$others" ]]
+then
+    others+="
+The Linux and Windows builds have passed an automated launch check only, not a try on real hardware, and lack some macOS features. See [platform support]($repo/blob/main/docs/platforms.md).
+"
+fi
 
 cat <<NOTES
 # Omni Pane $version
@@ -52,7 +85,7 @@ $table
 \`\`\`
 $checksums\`\`\`
 
-Verify a download with \`shasum -a 256 -c <file>.sha256\`.
+Verify a download with \`shasum -a 256 -c <file>.sha256\` on macOS or \`sha256sum -c <file>.sha256\` on Linux. On Windows, compare \`Get-FileHash <file>\` in PowerShell with the line above.
 
 ## Install on macOS
 
@@ -61,7 +94,7 @@ The build is not signed with a developer identity or notarized.
 1. Unzip and move **Omni Pane.app** to Applications.
 2. Open it once; macOS blocks it.
 3. Open **System Settings > Privacy & Security** and choose **Open Anyway**.
-
+$others
 ## Changes
 
 $(cat "$changes")

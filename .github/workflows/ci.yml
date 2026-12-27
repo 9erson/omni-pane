@@ -94,7 +94,8 @@ jobs:
         run: cargo build --locked -p omni-core --target ${{ matrix.target }}
       - name: Build the app
         run: cargo build --locked -p omni-pane --target ${{ matrix.target }}
-      # Proves the packages; the release workflow does not know them.
+      # Proves the packages on every code change, as the release workflow does
+      # only when the release machinery changes.
       - name: Package for Linux
         if: runner.os == 'Linux'
         run: scripts/package-linux.sh dist

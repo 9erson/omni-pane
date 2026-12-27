@@ -89,7 +89,7 @@ Both profiles replace the same locally ad hoc signed bundle. It registers Omni P
 ### Linux package
 
 > [!NOTE]
-> Not published. It has started on Ubuntu 24.04 with software rendering, and on no real machine yet; see [platform support](docs/platforms.md). It lacks what only macOS can do, such as web pages, printing, video playback and score engraving ([the list](docs/product.md#linux-and-windows)).
+> Releases carry this package, though none has been tagged yet. It has run only in CI and containers with software rendering, on no real machine; see [platform support](docs/platforms.md). It lacks what only macOS can do, such as web pages, printing, video playback and score engraving ([the list](docs/product.md#linux-and-windows)).
 
 On Ubuntu 24.04 (x86_64), with a Rust toolchain:
 
@@ -105,7 +105,7 @@ The script writes `OmniPane-X.Y.Z-linux-x86_64.tar.gz` and its `.sha256`: the ap
 ### Windows package
 
 > [!WARNING]
-> Not published, and never started on Windows; see [platform support](docs/platforms.md). It lacks what Linux lacks, Move to Trash, Run Python Script and the optional tools too.
+> Releases carry this package, though none has been tagged yet. Only CI's launch check has started it on Windows, and nobody has used it there; see [platform support](docs/platforms.md). It lacks what Linux lacks, Move to Trash, Run Python Script and the optional tools too.
 
 In Git Bash on Windows (x86_64), with Python 3, the Visual Studio C++ build tools and a Rust toolchain for `x86_64-pc-windows-msvc`:
 
@@ -128,7 +128,19 @@ Releases are built by `.github/workflows/release.yml`. Tagging is a human step.
 1. Set the version in `Cargo.toml` (`[workspace.package]`) and both values in `packaging/Info.plist` (`CFBundleShortVersionString`, `CFBundleVersion`), and merge that.
 2. Tag that commit `vX.Y.Z` and push the tag.
 
-The run stops before building if the tag and the three values disagree. It publishes `OmniPane-X.Y.Z-macos-arm64.zip` and its `.sha256`; without the macOS build there is no release. Which targets are expected is listed in `scripts/release-targets.tsv`, following [platform support](docs/platforms.md). A pull request that touches the release workflow or scripts, or a manual run, is a dry run: it uploads the archive and notes as workflow artifacts and publishes nothing.
+The run stops before building if the tag and the three values disagree. It publishes these, each with a `.sha256`, and release notes listing every target in `scripts/release-targets.tsv` as available, blocked or failed:
+
+| Asset | Made by | Without it |
+| --- | --- | --- |
+| `OmniPane-X.Y.Z-macos-arm64.zip` | `scripts/release-macos-arm64.sh` | there is no release |
+| `OmniPane-X.Y.Z-linux-x86_64.tar.gz` | `scripts/package-linux.sh` | the rest is published and the run ends red |
+| `OmniPane-X.Y.Z-windows-x86_64.zip` | `scripts/package-windows.sh` | the rest is published and the run ends red |
+
+The Linux and Windows packages must also pass their launch check. Re-running a failed job does not add its build to a release already published: publishing refuses an existing release.
+
+The targets follow [platform support](docs/platforms.md). To block one, remove its entry from the workflow's matrix and mark its row `blocked` with a reason, which the notes then show.
+
+A pull request that touches the release workflow, scripts or Linux and Windows packaging files, or a manual run, is a dry run: it uploads the archives and notes as workflow artifacts and publishes nothing.
 
 ### Disk space
 
