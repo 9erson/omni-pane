@@ -5,7 +5,6 @@ use omni_core::directory_columns::{ColumnSort, SortFields, compare_rows};
 use omni_core::favorites::{RowSection, canonicalize};
 use omni_core::sidebar::{Location, SidebarSection, Volume};
 use std::collections::HashMap;
-use std::os::unix::fs::MetadataExt;
 
 /// Favorite membership for one listing load: canonical favorite forms are
 /// computed once instead of per row. The former per-row `in_favorites`
@@ -302,23 +301,34 @@ fn row_from_entry(
             row.size = size(m.len());
             row.bytes = Some(m.len());
         }
-        let time = m.mtime();
-        row.modified = Some(time);
-        // localtime_r initializes the caller-owned tm on success.
-        let mut tm = std::mem::MaybeUninit::uninit();
-        if !unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
-            let t = unsafe { tm.assume_init() };
-            row.date = format!(
-                "{:04}-{:02}-{:02}  {:02}:{:02}",
-                t.tm_year + 1900,
-                t.tm_mon + 1,
-                t.tm_mday,
-                t.tm_hour,
-                t.tm_min
-            )
-        }
+        let time = modified(&m);
+        row.modified = time;
+        row.date = time
+            .and_then(crate::inspector::local_parts)
+            .map_or_else(String::new, |t| {
+                format!(
+                    "{:04}-{:02}-{:02}  {:02}:{:02}",
+                    t.tm_year + 1900,
+                    t.tm_mon + 1,
+                    t.tm_mday,
+                    t.tm_hour,
+                    t.tm_min
+                )
+            });
     }
     row
+}
+
+/// Seconds since 1970, also before it.
+fn modified(meta: &std::fs::Metadata) -> Option<i64> {
+    #[cfg(unix)]
+    return Some(std::os::unix::fs::MetadataExt::mtime(meta));
+    #[cfg(windows)]
+    meta.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|time| i64::try_from(time.as_secs()).ok())
 }
 
 /// Populate `size`, `bytes`, `modified`, `date`, and bounded sniffed `kind`
@@ -342,20 +352,20 @@ pub(super) fn populate_row_details(rows: &mut [Row]) {
             row.size = size(m.len());
             row.bytes = Some(m.len());
         }
-        let time = m.mtime();
-        row.modified = Some(time);
-        let mut tm = std::mem::MaybeUninit::uninit();
-        if !unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
-            let t = unsafe { tm.assume_init() };
-            row.date = format!(
-                "{:04}-{:02}-{:02}  {:02}:{:02}",
-                t.tm_year + 1900,
-                t.tm_mon + 1,
-                t.tm_mday,
-                t.tm_hour,
-                t.tm_min
-            );
-        }
+        let time = modified(&m);
+        row.modified = time;
+        row.date = time
+            .and_then(crate::inspector::local_parts)
+            .map_or_else(String::new, |t| {
+                format!(
+                    "{:04}-{:02}-{:02}  {:02}:{:02}",
+                    t.tm_year + 1900,
+                    t.tm_mon + 1,
+                    t.tm_mday,
+                    t.tm_hour,
+                    t.tm_min
+                )
+            });
     }
 }
 

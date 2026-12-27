@@ -1053,6 +1053,8 @@ pub fn save_odt_guarded(
             "ODT verification failed; the original file is unchanged"
         );
         guard(Some(temp))?;
+        // Windows does not replace a file that is still open.
+        drop((src, file));
         crate::store::replace_file(temp, path)?;
         Ok(verified)
     })

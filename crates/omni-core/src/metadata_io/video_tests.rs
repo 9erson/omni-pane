@@ -388,6 +388,7 @@ fn exiftool_only_ever_writes_the_private_copy() {
 /// An executable `exiftool` stand-in that answers every `-json` probe with
 /// `json` and appends each other call's arguments to a log file.
 fn fake_exiftool(dir: &std::path::Path, json: &str, tail: &str) -> (PathBuf, PathBuf) {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     let script = dir.join("exiftool");
     let log = dir.join("log");
@@ -400,6 +401,7 @@ fn fake_exiftool(dir: &std::path::Path, json: &str, tail: &str) -> (PathBuf, Pat
         ),
     )
     .unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     (script, log)
 }

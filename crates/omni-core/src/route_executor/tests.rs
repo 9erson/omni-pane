@@ -557,6 +557,7 @@ const PROBE_JSON: &str = r#"{"format":{"duration":"1.0"},"streams":[
 {"index":1,"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"44100"}]}"#;
 
 fn fake_tools(folder: &Path) -> (&'static ToolRegistry, ToolCapabilities) {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     for (binary, script) in [
         (
@@ -572,6 +573,7 @@ fn fake_tools(folder: &Path) -> (&'static ToolRegistry, ToolCapabilities) {
     ] {
         let path = folder.join(binary);
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let probe = FakeTools {

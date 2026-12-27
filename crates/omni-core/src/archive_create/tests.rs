@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -153,6 +154,7 @@ fn exclusions_follow_the_options() {
     assert!(names(&all).contains(&"project/deep/._a"));
 }
 
+#[cfg(unix)]
 #[test]
 fn links_are_skipped_by_default_and_cycles_terminate() {
     let root = tempfile::tempdir().unwrap();
@@ -259,6 +261,7 @@ fn leftovers(dir: &Path) -> Vec<String> {
     crate::archive_extract::test_support::sorted_dir_names(dir)
 }
 
+#[cfg(unix)]
 #[test]
 fn a_job_reports_unreadable_files_and_never_replaces() {
     let root = tempfile::tempdir().unwrap();

@@ -67,9 +67,8 @@ pub fn resolve_python_with_budget(script: &Path, budget: usize) -> PythonResolut
 
         // Symlink cycles terminate: a directory whose canonical form we have
         // already visited ends the walk and reports truncation.
-        let canonical = current
-            .canonicalize()
-            .unwrap_or_else(|_| current.to_path_buf());
+        let canonical =
+            crate::file_ops::canonical(&current).unwrap_or_else(|_| current.to_path_buf());
         if !visited.insert(canonical) {
             truncated = true;
             break;

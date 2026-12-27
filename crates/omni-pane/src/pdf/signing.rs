@@ -49,17 +49,21 @@ impl Identity {
 /// the signature.
 pub(super) fn post_timestamp(url: &str, request: &[u8]) -> Result<Vec<u8>, String> {
     let failed = || "The timestamp authority could not be reached".to_owned();
-    let mut child = std::process::Command::new("/usr/bin/curl")
-        .args(["--disable", "--silent", "--fail", "--max-time", "30"])
-        .args(["--max-filesize", "1048576", "--proto", "=http,https"])
-        .args(["--header", "Content-Type: application/timestamp-query"])
-        .args(["--data-binary", "@-", "--"])
-        .arg(url)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|_| failed())?;
+    let mut child = std::process::Command::new(if cfg!(windows) {
+        r"C:\Windows\System32\curl.exe"
+    } else {
+        "/usr/bin/curl"
+    })
+    .args(["--disable", "--silent", "--fail", "--max-time", "30"])
+    .args(["--max-filesize", "1048576", "--proto", "=http,https"])
+    .args(["--header", "Content-Type: application/timestamp-query"])
+    .args(["--data-binary", "@-", "--"])
+    .arg(url)
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .map_err(|_| failed())?;
     child
         .stdin
         .take()

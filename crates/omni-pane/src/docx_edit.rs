@@ -103,13 +103,12 @@ pub fn raw_parts<R: Read + std::io::Seek>(
 /// Create a private sibling and remove only the file we created, even
 /// on validation failure or a collision with another export.
 fn staged<T>(path: &Path, write: impl FnOnce(File, &Path) -> Result<T>) -> Result<T> {
-    use std::os::unix::fs::OpenOptionsExt;
     let temp = unique_temp_path(path, "docx");
-    let file = File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(&temp)?;
     let outcome = write(file, &temp);
     let _ = fs::remove_file(temp);
     outcome
@@ -177,6 +176,8 @@ pub fn save_docx_atomic(
             "Word verification failed"
         );
         guard()?;
+        // Windows does not replace a file that is still open.
+        drop((src, file));
         omni_core::store::replace_file(temp, path)?;
         Ok((doc, revision))
     })

@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
@@ -79,6 +80,7 @@ fn reasons(outcomes: &[JobItemOutcome]) -> String {
         .join("\n")
 }
 
+#[cfg(unix)]
 /// An archive of `project/` in `format`, holding junk files and an empty folder.
 fn source(dir: &Path, format: ArchiveFormat, password: Option<&str>) -> PathBuf {
     let work = tempfile::tempdir().unwrap();
@@ -108,6 +110,7 @@ fn expected() -> Vec<&'static str> {
     ]
 }
 
+#[cfg(unix)]
 #[test]
 fn every_container_repacks_into_every_other_keeping_payloads() {
     for format in ArchiveFormat::CONTAINERS {
@@ -150,6 +153,7 @@ fn every_container_repacks_into_every_other_keeping_payloads() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn folders_and_permissions_survive_and_existing_files_are_kept() {
     let dir = tempfile::tempdir().unwrap();
@@ -234,6 +238,7 @@ fn rar_and_single_streams_repack() {
     assert_eq!(unpack(&made[1], None)["notes.txt"], b"one file");
 }
 
+#[cfg(unix)]
 #[test]
 fn passwords_open_sources_and_lock_targets() {
     for format in [

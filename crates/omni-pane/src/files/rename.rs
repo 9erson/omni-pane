@@ -74,10 +74,9 @@ pub(crate) fn check_collision(source: &Path, new_name: &str) -> Result<PathBuf, 
 /// On a volume that ignores case, `Note.txt` finds `note.txt` itself. A hard
 /// link is the same file under a name of its own, which the folder lists.
 fn finds_itself(source: &Path, dest: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
     let id = |path: &Path| {
         let meta = std::fs::symlink_metadata(path).ok()?;
-        Some((meta.dev(), meta.ino()))
+        Some(omni_core::file_ops::identity(&meta))
     };
     let listed = || {
         let entries = std::fs::read_dir(dest.parent()?).ok()?;

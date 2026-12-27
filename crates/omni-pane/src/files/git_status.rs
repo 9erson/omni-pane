@@ -17,8 +17,6 @@
 //! so nothing blocks.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -169,6 +167,17 @@ fn status_query(work_tree: &Path) -> Option<Vec<u8>> {
     Some(output.stdout)
 }
 
+/// Git writes paths as the bytes the system uses, and as UTF-8 on Windows.
+#[cfg(unix)]
+fn entry_path(bytes: &[u8]) -> &std::ffi::OsStr {
+    std::os::unix::ffi::OsStrExt::from_bytes(bytes)
+}
+
+#[cfg(windows)]
+fn entry_path(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
 /// Parse the `## <branch>` header emitted by `git status --porcelain=v1 -z --branch`.
 fn parse_branch_header(entry: &[u8]) -> Option<String> {
     let rest = entry.strip_prefix(b"## ")?;
@@ -210,7 +219,7 @@ fn parse_porcelain_detailed(
         if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
             entries.next();
         }
-        let abs = work_tree.join(OsStr::from_bytes(path));
+        let abs = work_tree.join(entry_path(path));
         let state = if x == b'?' && y == b'?' {
             FileGitState::Untracked
         } else if x != b' ' && y != b' ' {

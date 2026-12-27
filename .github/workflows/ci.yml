@@ -92,5 +92,4 @@ jobs:
       - name: Build omni-core
         run: cargo build --locked -p omni-core --target ${{ matrix.target }}
       - name: Build the app
-        if: runner.os == 'Linux'
         run: cargo build --locked -p omni-pane --target ${{ matrix.target }}

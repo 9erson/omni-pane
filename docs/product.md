@@ -12,6 +12,8 @@ Both use Ctrl where macOS uses Command, and menus, tooltips and **Keyboard Short
 
 What only macOS can do is not offered: web pages, HTML preview and the PDF exports and captures made from them, printing, sharing, speech, recognizing text and subjects in images, colour profiles, camera, scanner and device import, screenshots, New from Clipboard, Open With, video playback, saved signatures, Contacts AutoFill, HEIC, AVIF, Camera RAW and similar image formats, and update checks. A web link opens in the default browser. A score says that engraving is not available and still lists its parts. **Show in Folder** opens the folder an item is in.
 
+On Windows, Move to Trash and Run Python Script are not offered either. A terminal starts PowerShell, or the command prompt without it.
+
 On Linux, Move to Trash uses the desktop's trash and can be undone; an item whose volume has no trash stays where it is. File dialogs need a desktop portal, and a missing one is named. PDF stamps and page numbers use Arial, Times New Roman and Courier New, or the Liberation fonts in their place.
 
 ## PDF: split, merge, compare and page tools

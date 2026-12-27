@@ -270,7 +270,7 @@ fn probe_in(
         .args(["-format_whitelist", INPUT_FORMATS])
         .args(["-show_format", "-show_streams", "-show_chapters"])
         .args(["-of", "json", "-i"])
-        .arg(source.canonicalize()?);
+        .arg(crate::file_ops::canonical(&source)?);
     let report = run(command, 2 * 1024 * 1024, cancelled)?;
     Ok(serde_json::from_slice(&report.stdout)?)
 }
@@ -318,7 +318,7 @@ pub fn export_with_tools(
         .args(["-n", "-xerror"])
         .args(args.input)
         .arg("-i")
-        .arg(source.canonicalize()?)
+        .arg(crate::file_ops::canonical(&source)?)
         .args(["-map", "0:a:0"])
         .args(args.output)
         .args(["-bitexact", "-fs"])
@@ -397,11 +397,11 @@ impl Conversion {
         cmd = cmd
             .args(["-format_whitelist", INPUT_FORMATS])
             .args(["-n", "-xerror", "-i"])
-            .arg(source.canonicalize()?);
+            .arg(crate::file_ops::canonical(&source)?);
         if let Some(tags) = tags {
             cmd = cmd
                 .args(["-format_whitelist", INPUT_FORMATS, "-i"])
-                .arg(tags.canonicalize()?);
+                .arg(crate::file_ops::canonical(&tags)?);
         }
         if self.target == Target::Artwork {
             cmd = cmd.args(["-map", "0:v:0", "-frames:v", "1", "-c:v", "png"]);

@@ -97,6 +97,8 @@ pub(crate) fn offers_on(platform: Platform, command: &Command) -> bool {
         // Only the macOS build is published.
         | Command::CheckForUpdates => false,
         Command::DeleteFile => platform != Platform::Windows,
+        // The command line it types is a Unix shell's.
+        Command::RunPythonScript => platform != Platform::Windows,
         Command::Viewer(viewer) => viewer_offers(viewer),
         _ => true,
     }

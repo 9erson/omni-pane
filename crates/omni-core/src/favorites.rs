@@ -28,7 +28,7 @@ pub fn same_target(a: &Path, b: &Path, canonical: &dyn Fn(&Path) -> Option<PathB
 /// Production canonicalization: resolve symlinks; failures simply do not
 /// match (missing targets keep their stored-path identity).
 pub fn canonicalize(path: &Path) -> Option<PathBuf> {
-    path.canonicalize().ok()
+    crate::file_ops::canonical(&path).ok()
 }
 
 /// Ordered, deduplicated favorite paths (files and folders).
@@ -302,12 +302,12 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn toggle_dedupes_by_canonical_path_and_preserves_order() {
         let dir = temp_dir("toggle");
         let work = dir.join("work");
         fs::create_dir(&work).unwrap();
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&work, dir.join("work-link")).unwrap();
         let mut favorites = Favorites::from_paths(vec![work.clone()]);
         // Same directory via a symlink spelling is a toggle-off.
@@ -347,6 +347,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn rename_prefix_matches_non_canonical_spellings_of_old() {
         // A favorite entered via a symlink spelling of the renamed folder
@@ -357,7 +358,6 @@ mod tests {
         fs::create_dir(&real).unwrap();
         fs::write(real.join("note.md"), "").unwrap();
         let link = dir.join("link");
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
         let mut favorites =

@@ -336,7 +336,7 @@ pub fn collisions(
                 !entry.is_split(),
                 "Split or multi-volume RAR archives are not supported"
             );
-            let name = entry.filename.to_string_lossy().into_owned();
+            let name = listing::rar_name(&entry.filename);
             consider(&name, !entry.is_directory(), entry.is_encrypted());
         }
     } else if listing::is_tar(&head) {
@@ -870,10 +870,7 @@ fn extract_rar(path: &Path, runner: &mut Runner<'_>) -> Result<()> {
                 !entry.is_split(),
                 "Split or multi-volume RAR archives are not supported"
             );
-            names.push((
-                entry.filename.to_string_lossy().into_owned(),
-                entry.is_directory(),
-            ));
+            names.push((listing::rar_name(&entry.filename), entry.is_directory()));
         }
     }
     let mut read = 0;
@@ -886,7 +883,7 @@ fn extract_rar(path: &Path, runner: &mut Runner<'_>) -> Result<()> {
             !entry.is_split(),
             "Split or multi-volume RAR archives are not supported"
         );
-        let name = entry.filename.to_string_lossy().into_owned();
+        let name = listing::rar_name(&entry.filename);
         let size = entry.unpacked_size;
         read += 1;
         // Unix hosts store the mode here; DOS attributes are far smaller.
@@ -1269,7 +1266,10 @@ pub(crate) mod test_support {
                 if path.is_dir() {
                     folders.push(path.clone());
                 } else {
-                    found.insert(name.into_owned(), fs::read(&path).unwrap());
+                    found.insert(
+                        name.replace(std::path::MAIN_SEPARATOR, "/"),
+                        fs::read(&path).unwrap(),
+                    );
                 }
             }
         }

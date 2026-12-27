@@ -86,7 +86,9 @@ fn skipped_dir(name: &str) -> bool {
 pub fn search_roots(roots: &[PathBuf], favorites: &[PathBuf]) -> Vec<PathBuf> {
     // One canonicalization per candidate: a path is a duplicate when it is
     // literally kept already or resolves to an already-kept canonical path.
-    let identity = |p: &Path| -> PathBuf { p.canonicalize().unwrap_or_else(|_| p.to_owned()) };
+    let identity = |p: &Path| -> PathBuf {
+        omni_core::file_ops::canonical(&p).unwrap_or_else(|_| p.to_owned())
+    };
     let mut kept: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(roots.len() + favorites.len());
     for path in roots.iter().chain(favorites.iter()) {
         let canon = identity(path);
@@ -759,7 +761,7 @@ impl FindRootsPanel {
         let mut staged_any = false;
         for (path, scanned) in files {
             // Documents are stored by canonical path; a root may be an alias.
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let canonical = omni_core::file_ops::canonical(&path).unwrap_or_else(|_| path.clone());
             let doc = workspace.doc_for_path(&canonical);
             let decision = match doc {
                 Some(doc) if workspace.has_live_buffer(doc) => {

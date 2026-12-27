@@ -8,7 +8,7 @@ pub(crate) trait VolumeSource: Send + Sync {
     fn volumes(&self) -> Vec<Volume>;
 }
 
-/// The file manager's mounted-volume list; empty off macOS.
+/// The file manager's mounted-volume list; empty on Linux.
 pub(crate) struct SystemVolumes;
 
 #[cfg(target_os = "macos")]
@@ -54,7 +54,27 @@ impl VolumeSource for SystemVolumes {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// The drives, by letter.
+#[cfg(windows)]
+impl VolumeSource for SystemVolumes {
+    fn volumes(&self) -> Vec<Volume> {
+        // SAFETY: takes nothing and returns one bit per letter.
+        let drives = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        (b'A'..=b'Z')
+            .filter(|letter| drives & (1 << (letter - b'A')) != 0)
+            .map(|letter| {
+                let name = format!("{}:", char::from(letter));
+                Volume {
+                    path: format!("{name}\\").into(),
+                    name,
+                    hidden: false,
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl VolumeSource for SystemVolumes {
     fn volumes(&self) -> Vec<Volume> {
         Vec::new()

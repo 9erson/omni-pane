@@ -6385,6 +6385,7 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "url",
  "usvg 0.45.1",
+ "windows-sys 0.61.2",
  "zip 4.2.0",
 ]
 

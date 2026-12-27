@@ -846,7 +846,7 @@ fn rar_index(
                 !entry.is_split(),
                 "Split or multi-volume RAR archives are not supported"
             );
-            let name = entry.filename.to_string_lossy().into_owned();
+            let name = rar_name(&entry.filename);
             index.add(
                 Member {
                     name: name.clone(),
@@ -874,6 +874,17 @@ fn rar_index(
     Ok(index)
 }
 
+/// A RAR member's name with the separators every other format has. UnRAR gives
+/// the system's own, which on Windows would read as part of an unsafe name.
+pub(crate) fn rar_name(path: &Path) -> String {
+    let name = path.to_string_lossy();
+    if cfg!(windows) {
+        name.replace('\\', "/")
+    } else {
+        name.into_owned()
+    }
+}
+
 /// The second streaming pass of [`rar_index`]: walk to `name` and read it.
 fn rar_member(
     mut archive: unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>,
@@ -885,7 +896,7 @@ fn rar_member(
         let Some(cursor) = archive.read_header()? else {
             anyhow::bail!("Selected archive member disappeared");
         };
-        if cursor.entry().filename != std::path::Path::new(name) {
+        if rar_name(&cursor.entry().filename) != name {
             archive = cursor.skip()?;
             continue;
         }

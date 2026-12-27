@@ -339,7 +339,7 @@ impl AudioConcatPlan {
         for input in &self.inputs {
             command = command
                 .args(["-format_whitelist", convert::INPUT_FORMATS, "-i"])
-                .arg(input.path.canonicalize()?);
+                .arg(crate::file_ops::canonical(&input.path)?);
         }
         let output = stage.output(&format!("audio.{}", self.options.target.extension()));
         let command = command

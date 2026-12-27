@@ -328,6 +328,18 @@ pub(crate) fn publish_folder(staged: &Path, wanted: &Path) -> Result<PathBuf, St
             name.push(format!("-{n}"));
         }
         let name = PathBuf::from(name);
+        // Windows does not rename over a folder, not even an empty one, and
+        // its own rename refuses a name that is taken.
+        if cfg!(windows) {
+            if fs::symlink_metadata(&name).is_ok() {
+                continue;
+            }
+            match crate::file_ops::rename_new(staged, &name) {
+                Ok(()) => return Ok(name),
+                Err(_) if fs::symlink_metadata(&name).is_ok() => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
         match fs::create_dir(&name) {
             Ok(()) => {
                 return fs::rename(staged, &name)
