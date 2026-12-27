@@ -395,9 +395,9 @@ impl Operation {
             }
             Copy(from, to) => {
                 if !from.is_symlink() && from.is_dir() {
-                    let parent = to.parent().context("Missing destination")?.canonicalize()?;
+                    let parent = file_ops::canonical(to.parent().context("Missing destination")?)?;
                     ensure!(
-                        !parent.starts_with(omni_core::file_ops::canonical(&from)?),
+                        !parent.starts_with(file_ops::canonical(from)?),
                         "Cannot copy a folder inside itself"
                     );
                 }

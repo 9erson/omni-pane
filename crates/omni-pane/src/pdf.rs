@@ -1488,6 +1488,19 @@ fn mutate_document_in_worker<'a>(
         history.entry(doc_id).or_default().record(before);
         return Ok(outcome);
     }
+    if let PageMutation::Annotate(markup::AnnotationEdit::Recolor { page, index, color }) =
+        &mutation
+    {
+        let (page, index) = (*page as usize, *index as usize);
+        let updated = omni_core::pdf_markup_color::recolor(&before, page, index, *color)?;
+        let staged = pdfium
+            .load_pdf_from_byte_vec(updated, None)
+            .map_err(|_| "Cannot recolor the annotation".to_owned())?;
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
     if let PageMutation::OcrLayer(pages) = &mutation {
         let updated = omni_core::pdf_ocr::add_text_layer(&before, pages, &|| Ok(()))?;
         let staged = pdfium
@@ -10857,6 +10870,82 @@ mod tests {
         smol::block_on(rx)
             .unwrap()
             .expect("annotation extraction should complete")
+    }
+
+    /// Showing a page gives its markup generated appearances, which a save
+    /// then keeps; the colour stays the user's to change.
+    #[::core::prelude::v1::test]
+    fn shown_markup_can_be_recolored_before_and_after_a_save() {
+        use omni_core::pdf_markup::{MarkupKind, PALETTE};
+        let Ok(worker) = ensure_engine() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("recolor.pdf");
+        fs::write(&source, build_searchable_test_pdf(&["alpha beta gamma"])).unwrap();
+        let (stamp, _) = open_for_edit(&worker, 4430, source.clone());
+        let kinds = [
+            MarkupKind::Highlight,
+            MarkupKind::Underline,
+            MarkupKind::Strikeout,
+            MarkupKind::Note,
+        ];
+        for (row, kind) in kinds.into_iter().enumerate() {
+            let quads = match kind {
+                MarkupKind::Note => Vec::new(),
+                _ => vec![(0.1, 0.1 + row as f32 * 0.1, 0.4, 0.04)],
+            };
+            let add = markup::AnnotationEdit::Add {
+                page: 0,
+                kind,
+                color: PALETTE[0],
+                contents: "text".into(),
+                author: None,
+                quads,
+                anchor: (0.7, 0.7),
+            };
+            mutate(&worker, 4430, PageMutation::Annotate(add));
+        }
+        let show = |doc| {
+            let rx = worker.request(|reply| WorkerReq::Raster {
+                doc_id: doc,
+                page_index: 0,
+                pixel_w: 200,
+                pixel_h: 200,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply,
+            });
+            smol::block_on(rx).unwrap().unwrap();
+        };
+        let recolor = |doc, color| {
+            show(doc);
+            let count = extract_markup(&worker, doc).len() as u32;
+            for index in 0..count {
+                let edit = markup::AnnotationEdit::Recolor {
+                    page: 0,
+                    index,
+                    color,
+                };
+                mutate(&worker, doc, PageMutation::Annotate(edit));
+            }
+            show(doc);
+            let found = extract_markup(&worker, doc);
+            assert_eq!(found.iter().map(|i| i.kind).collect::<Vec<_>>(), kinds);
+            for info in found {
+                assert_eq!(info.color, color, "{:?}", info.kind);
+            }
+        };
+        recolor(4430, PALETTE[2]);
+        let rx = worker.request(|reply| WorkerReq::SaveDocument {
+            doc_id: 4430,
+            path: source.clone(),
+            expected: stamp,
+            redactions: Vec::new(),
+            check: None,
+            reply,
+        });
+        smol::block_on(rx).unwrap().expect("save succeeds");
+        open_for_edit(&worker, 4431, source.clone());
+        recolor(4431, PALETTE[3]);
     }
 
     #[::core::prelude::v1::test]

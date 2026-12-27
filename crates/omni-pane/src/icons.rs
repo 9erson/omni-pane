@@ -152,7 +152,7 @@ fn is_special_folder(path: &Path, home: &Path) -> bool {
     {
         return true;
     }
-    let home_canon = home.canonicalize().unwrap_or_else(|_| home.to_owned());
+    let home_canon = omni_core::file_ops::canonical(home).unwrap_or_else(|_| home.to_owned());
     for base in [home, home_canon.as_path()] {
         if path == base {
             return true;

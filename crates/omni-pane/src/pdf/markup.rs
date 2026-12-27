@@ -15,6 +15,7 @@ use omni_core::pdf_markup::{
     AnnotationInfo, DEFAULT_COLOR, MarkupColor, MarkupKind, markup_quads_in_points,
     note_anchor_in_points,
 };
+use omni_core::pdf_markup_color::Colors;
 
 /// One viewer-side markup edit (#442), addressed by `(page, annotation
 /// index)` like the pure [`omni_core::pdf_edit::PdfEditOp`] markup ops.
@@ -81,34 +82,31 @@ pub(super) fn visible_box(page: &PdfPage<'_>) -> Result<(f64, f64, f64, f64), St
     Ok(box_points(&rect.bounds))
 }
 
-/// The colour an annotation shows.
+/// The colour an annotation shows, from its own `/C`.
 ///
-/// pdfium-render's own `stroke_color` must not be asked once an annotation has
-/// an appearance stream: it then passes the annotation to PDFium as if it were
-/// a page object, which reads foreign memory and crashes on Linux. The colour
-/// of what the stream draws is the one on the page anyway.
-fn annotation_color(annotation: &PdfPageAnnotation<'_>) -> Option<MarkupColor> {
-    let objects = annotation.objects();
-    let color = if objects.is_empty() {
-        annotation.stroke_color().ok()?
-    } else {
-        objects
-            .iter()
-            .filter_map(|object| {
-                let path = object.as_path_object()?;
-                // A highlight is filled, and a line is stroked.
-                match path.is_stroked() {
-                    Ok(true) => path.stroke_color().ok(),
-                    _ => path.fill_color().ok(),
-                }
-            })
-            .next()?
-    };
-    Some(MarkupColor {
-        r: color.red(),
-        g: color.green(),
-        b: color.blue(),
-    })
+/// pdfium-render's `stroke_color` must not be asked once an annotation has an
+/// appearance stream: it then passes the annotation to PDFium as if it were a
+/// page object, which reads foreign memory and crashes on Linux. What the
+/// stream draws is no answer either, as PDFium draws every note yellow. The
+/// serialized document has the colour; `stored` is parsed when first needed.
+fn annotation_color(
+    doc: &PdfDocument<'_>,
+    stored: &mut Option<Option<Colors>>,
+    annotation: &PdfPageAnnotation<'_>,
+    (page, index): (usize, usize),
+) -> Option<MarkupColor> {
+    if annotation.objects().is_empty() {
+        let color = annotation.stroke_color().ok()?;
+        return Some(MarkupColor {
+            r: color.red(),
+            g: color.green(),
+            b: color.blue(),
+        });
+    }
+    stored
+        .get_or_insert_with(|| Colors::read(&doc.save_to_bytes().ok()?))
+        .as_ref()?
+        .get(page, index)
 }
 
 /// Extract every markup annotation in the document for the Highlights &
@@ -119,6 +117,7 @@ pub(super) fn extract_annotations_in_worker(doc: &PdfDocument<'_>) -> Vec<Annota
     const PER_PAGE_CAP: usize = 256;
     const TOTAL_CAP: usize = 1024;
     let mut out = Vec::new();
+    let mut stored = None;
     let count = usize::from(doc.pages().len()).min(PAGE_CAP);
     for i in 0..count {
         let Ok(page) = doc.pages().get(u16::try_from(i).unwrap_or(u16::MAX)) else {
@@ -132,7 +131,8 @@ pub(super) fn extract_annotations_in_worker(doc: &PdfDocument<'_>) -> Vec<Annota
                 PdfPageAnnotationType::Text => MarkupKind::Note,
                 _ => continue,
             };
-            let color = annotation_color(&annotation).unwrap_or(DEFAULT_COLOR);
+            let color = annotation_color(doc, &mut stored, &annotation, (i, index))
+                .unwrap_or(DEFAULT_COLOR);
             out.push(AnnotationInfo {
                 page: i as u32,
                 index: index as u32,
@@ -293,19 +293,8 @@ pub(super) fn apply_annotation_edit(
                 .set_contents(contents)
                 .map_err(|_| "Cannot edit the annotation".to_owned())
         }
-        AnnotationEdit::Recolor { index, color, .. } => {
-            let mut annotation = annotations
-                .get(*index as usize)
-                .map_err(|_| "The annotation is gone — reopen the document".to_owned())?;
-            // See `annotation_color`: with an appearance stream this would
-            // write to foreign memory.
-            if !annotation.objects().is_empty() {
-                return Err("This annotation draws its own colour, which cannot be changed".into());
-            }
-            annotation
-                .set_stroke_color(pdf_color(*color))
-                .map_err(|_| "Cannot recolor the annotation".to_owned())
-        }
+        // Written into the serialized document by `omni_core::pdf_markup_color`.
+        AnnotationEdit::Recolor { .. } => Err("Cannot recolor the annotation".to_owned()),
         AnnotationEdit::Delete { index, .. } => {
             let annotation = annotations
                 .get(*index as usize)
